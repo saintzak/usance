@@ -162,7 +162,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
           </div>
 
           <h1 className="font-serif text-4xl font-normal leading-[1.06] tracking-[-0.025em] text-ink sm:text-5xl">
-            Sell your buyer&apos;s post-dated promise today.
+            Sell your buyer&apos;s <span className="whitespace-nowrap">post-dated</span> promise today.
           </h1>
 
           <p className="max-w-xl text-base leading-relaxed text-[#45433e]">
@@ -570,6 +570,9 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
                             {bill.isStagedDefaulter && (
                               <span className="text-[10px] text-pastel-redInk">Staged defaulter</span>
                             )}
+                            {bill.status === 4 && (
+                              <span className="text-[10px] text-muted">Refusal / delisted test</span>
+                            )}
                           </div>
                         </div>
                         <StatusBadge
@@ -647,6 +650,9 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
                               <span className="mt-0.5 inline-block text-[10px] text-pastel-greenInk">
                                 ERC-8004 #{bill.debtorAgentId}
                               </span>
+                            )}
+                            {bill.status === 4 && (
+                              <span className="mt-0.5 block text-[10px] text-muted">Refusal / delisted test</span>
                             )}
                           </td>
                           <td className="px-4 py-3.5 font-mono text-xs text-[#45433e]">

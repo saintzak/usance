@@ -167,6 +167,7 @@ curl -s -X POST http://localhost:3000/api/desk \
     { "rule": "EIP-3009 authorization unvoided", "pass": true, "detail": "Authorization valid on tUSD8" },
     { "rule": "Zero-dishonor credit check", "pass": true, "detail": "Address dishonors: 0 | Agent owner dishonors: 0" }
   ]
+  // 5 additional rule rows truncated for brevity
 }
 ```
 
@@ -175,15 +176,15 @@ curl -s -X POST http://localhost:3000/api/desk \
 ```bash
 curl -s -X POST http://localhost:3000/api/relay \
   -H "content-type: application/json" \
-  -d '{"action":"settle","billId":"107197477851621469625381109818191053023964820010887404479292656028861160909452"}'
+  -d '{"action":"settle","billId":"39039366263173352503846750767019772137442524246140467437164563099205158501810"}'
 ```
 
 ```json
 {
   "action": "settle",
-  "billId": "107197477851621469625381109818191053023964820010887404479292656028861160909452",
-  "txHash": "0xcc7ba4c6...",
-  "explorerUrl": "https://explorer-test.qday.info/tx/0xcc7ba4c6...",
+  "billId": "39039366263173352503846750767019772137442524246140467437164563099205158501810",
+  "txHash": "0xcc7ba4c60ac97b4afc7a302dd0bafbcad1b863cf6a993429ba247ddfe97f979f",
+  "explorerUrl": "https://explorer-test.qday.info/tx/0xcc7ba4c60ac97b4afc7a302dd0bafbcad1b863cf6a993429ba247ddfe97f979f",
   "status": "success"
 }
 ```
