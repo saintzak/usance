@@ -1,0 +1,23 @@
+{
+  "name": "usance",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Post-dated EIP-3009 trade bills and permit-bounded AI factoring desk on QDay Aevum Testnet",
+  "license": "MIT",
+  "workspaces": [
+    "contracts",
+    "packages/usance-sdk",
+    "web"
+  ],
+  "scripts": {
+    "contracts:build": "npm --workspace contracts run build",
+    "contracts:test": "npm --workspace contracts run test",
+    "contracts:test:fork": "npm --workspace contracts run test:fork",
+    "contracts:check-shanghai": "npm --workspace contracts run check:shanghai",
+    "sdk:build": "npm --workspace packages/usance-sdk run build",
+    "sdk:test": "npm --workspace packages/usance-sdk run test",
+    "web:dev": "npm --workspace web run dev",
+    "web:build": "npm --workspace web run build",
+    "web:lint": "npm --workspace web run typecheck"
+  }
+}

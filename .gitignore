@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnp/
+.pnp.js
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+*.keystore.json
+.testnet-wallet.json
+
+# Hardhat & Solidity build artifacts
+contracts/artifacts/
+contracts/cache/
+contracts/typechain-types/
+
+# Next.js & build outputs
+web/.next/
+web/out/
+packages/*/dist/
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Local planning / agent clutter (never commit)
+task_plan.md
+AGENTS.md
+CLAUDE.md
+COMPETITION-RULES.md
+SESSION_PROMPT.md
+.gemini/
+.antigravity/
+.opencode/
+scratch/

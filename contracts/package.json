@@ -1,0 +1,31 @@
+{
+  "name": "@usance/contracts",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "hardhat compile && node tools/check-shanghai.mjs",
+    "check:shanghai": "node tools/check-shanghai.mjs",
+    "test": "hardhat test test/unit/UsanceBills.test.ts",
+    "test:fork": "node tools/run-fork-test.mjs",
+    "deploy:aevum": "hardhat run scripts/deploy.ts --network aevum",
+    "lifecycle:aevum": "hardhat run scripts/lifecycle.ts --network aevum"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "5.1.0"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-chai-matchers": "^2.0.8",
+    "@nomicfoundation/hardhat-ethers": "^3.0.8",
+    "@nomicfoundation/hardhat-network-helpers": "^1.0.12",
+    "@types/chai": "^4.3.20",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.10.2",
+    "chai": "^4.5.0",
+    "ethers": "^6.13.5",
+    "hardhat": "^2.22.19",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.7.3",
+    "viem": "^2.23.15"
+  }
+}
