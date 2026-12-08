@@ -62,7 +62,7 @@ describe("AevumFork (Real tUSD8 + ERC-8004)", function () {
 
     // Deploy UsanceBills against REAL tUSD8 and REAL ERC-8004
     const UsanceBills = await ethers.getContractFactory("UsanceBills");
-    const usance = await UsanceBills.deploy(REAL_TUSD8, REAL_ERC8004);
+    const usance: any = await UsanceBills.deploy(REAL_TUSD8, REAL_ERC8004);
     await usance.waitForDeployment();
     const usanceAddr = await usance.getAddress();
 

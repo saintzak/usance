@@ -1,0 +1,616 @@
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+import {
+  AEVUM_CHAIN_ID,
+  TUSD8_ADDRESS,
+  addressUrl,
+  buildCancelTypedData,
+  computeBuyNonce,
+  computeDiscountBps,
+  fiatTokenAbi,
+  formatCountdown,
+  formatUsd8,
+  parseUsd8,
+  receiveWithAuthorizationTypes,
+  shortAddress,
+  toPlainError,
+  tusd8Domain,
+  txUrl,
+  usanceBillsAbi,
+  type Address,
+} from "@usance/sdk";
+import { USANCE_ADDRESS, PRIMARY_LINE_ID } from "@/lib/config";
+import type { BillSnapshot, CreditLineSnapshot, CreditRecordSnapshot } from "@/lib/server/ledger";
+import { StatusBadge } from "@/components/StatusBadge";
+import { connectBrowserWallet, signTypedDataWithWallet } from "@/lib/client/wallet";
+
+interface BillDetailPayload {
+  bill: BillSnapshot;
+  debtorAddressRecord: CreditRecordSnapshot;
+  debtorAgentRecord: CreditRecordSnapshot | null;
+  debtorUsdBalance: string;
+  debtorBlacklisted: boolean;
+  blockTimestamp: number;
+  primaryLine: CreditLineSnapshot | null;
+}
+
+interface DeskQuote {
+  decision: "APPROVE" | "REFUSE";
+  recommendedMaxPrice: string;
+  txHash?: string;
+  explorerUrl?: string;
+  checks: { rule: string; pass: boolean; detail: string }[];
+}
+
+export default function BillDetailPage() {
+  const params = useParams<{ id: string }>();
+  const billId = params.id;
+
+  const [detail, setDetail] = useState<BillDetailPayload | null>(null);
+  const [nowSec, setNowSec] = useState<number>(Math.floor(Date.now() / 1000));
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; txUrl?: string } | null>(null);
+  const [quote, setQuote] = useState<DeskQuote | null>(null);
+  const [askInput, setAskInput] = useState("0.0194");
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/bill/${billId}`, { cache: "no-store" });
+      if (res.ok) {
+        const json: BillDetailPayload = await res.json();
+        setDetail(json);
+        setNowSec(json.blockTimestamp);
+        const defaultAsk = (BigInt(json.bill.face) * 97n) / 100n;
+        setAskInput(formatUsd8(defaultAsk, 4).replace(/,/g, ""));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [billId]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    const id = setInterval(() => setNowSec((t) => t + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  async function runRelay(action: "settle" | "protest" | "dishonor") {
+    setBusy(action);
+    setMessage(null);
+    try {
+      const res = await fetch("/api/relay", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action, billId }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || `Failed to ${action}.`);
+      setMessage({ kind: "ok", text: `Executed ${action}() on Aevum Testnet.`, txUrl: json.explorerUrl });
+      await load();
+    } catch (err) {
+      setMessage({ kind: "err", text: toPlainError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function runKeeperSettleOrProtest() {
+    setBusy("keeper");
+    setMessage(null);
+    try {
+      const res = await fetch("/api/sandbox", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scenario: "settle_or_protest", billId }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Keeper call failed.");
+      setMessage({
+        kind: "ok",
+        text:
+          json.outcome === "settled"
+            ? "Bill settled on-chain! Full face value paid to current NFT holder."
+            : json.note || "Formal protest recorded on-chain.",
+        txUrl: json.explorerUrl,
+      });
+      await load();
+    } catch (err) {
+      setMessage({ kind: "err", text: toPlainError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function runDesk(action: "quote" | "factor") {
+    setBusy(`desk-${action}`);
+    setMessage(null);
+    try {
+      const res = await fetch("/api/desk", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action, billId, lineId: PRIMARY_LINE_ID.toString() }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Desk request failed.");
+      setQuote(json);
+      if (action === "factor" && json.txHash) {
+        setMessage({
+          kind: "ok",
+          text: "AI Factoring Desk bought this bill into the Treasury.",
+          txUrl: json.explorerUrl,
+        });
+        await load();
+      }
+    } catch (err) {
+      setMessage({ kind: "err", text: toPlainError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleOwnerList() {
+    if (!detail) return;
+    setBusy("list");
+    setMessage(null);
+    try {
+      const { client, address } = await connectBrowserWallet();
+      const ask = parseUsd8(askInput);
+      const expiry = detail.bill.dueAt - 5;
+      const hash = await client.writeContract({
+        account: address,
+        chain: client.chain,
+        address: USANCE_ADDRESS,
+        abi: usanceBillsAbi,
+        functionName: "list",
+        args: [BigInt(billId), ask, expiry],
+        type: "legacy",
+        gasPrice: 1_000_000_000n,
+      });
+      setMessage({ kind: "ok", text: "Bill listed for factoring.", txUrl: txUrl(hash) });
+      setTimeout(load, 2500);
+    } catch (err) {
+      setMessage({ kind: "err", text: toPlainError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleGaslessDirectBuy() {
+    if (!detail || !detail.bill.listing.active) return;
+    setBusy("buy");
+    setMessage(null);
+    try {
+      const { address } = await connectBrowserWallet();
+      const price = BigInt(detail.bill.listing.price);
+      const version = BigInt(detail.bill.listing.version);
+      const buyNonce = computeBuyNonce(AEVUM_CHAIN_ID, USANCE_ADDRESS, BigInt(billId), price, version, address);
+      const validAfter = Math.max(0, nowSec - 30);
+      const validBefore = nowSec + 1800;
+
+      const buyerSig = await signTypedDataWithWallet(address, {
+        domain: tusd8Domain(AEVUM_CHAIN_ID, TUSD8_ADDRESS),
+        types: receiveWithAuthorizationTypes,
+        primaryType: "ReceiveWithAuthorization",
+        message: {
+          from: address,
+          to: USANCE_ADDRESS,
+          value: price,
+          validAfter: BigInt(validAfter),
+          validBefore: BigInt(validBefore),
+          nonce: buyNonce,
+        },
+      });
+
+      const res = await fetch("/api/relay", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "buy",
+          billId,
+          expectedPrice: price.toString(),
+          buyer: address,
+          validAfter,
+          validBefore,
+          buyerSig,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Gasless buy failed.");
+      setMessage({ kind: "ok", text: "Purchased bill gaslessly via EIP-3009.", txUrl: json.explorerUrl });
+      await load();
+    } catch (err) {
+      setMessage({ kind: "err", text: toPlainError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDebtorCancel() {
+    if (!detail) return;
+    setBusy("cancel");
+    setMessage(null);
+    try {
+      const { client, address } = await connectBrowserWallet();
+      const cancelTyped = buildCancelTypedData(AEVUM_CHAIN_ID, address as Address, detail.bill.nonceHex, TUSD8_ADDRESS);
+      const sig = await signTypedDataWithWallet(address, {
+        domain: cancelTyped.domain,
+        types: cancelTyped.types,
+        primaryType: cancelTyped.primaryType,
+        message: cancelTyped.message,
+      });
+      const hash = await client.writeContract({
+        account: address,
+        chain: client.chain,
+        address: TUSD8_ADDRESS,
+        abi: fiatTokenAbi,
+        functionName: "cancelAuthorization",
+        args: [address, detail.bill.nonceHex, sig],
+        type: "legacy",
+        gasPrice: 1_000_000_000n,
+      });
+      setMessage({
+        kind: "ok",
+        text: "Authorization canceled on tUSD8. Anyone may now call Dishonor to stamp the bill permanently.",
+        txUrl: txUrl(hash),
+      });
+      setTimeout(load, 2500);
+    } catch (err) {
+      setMessage({ kind: "err", text: toPlainError(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (loading) {
+    return <div className="ledger-card p-8 text-sm text-muted">Loading bill dossier from Aevum 44005...</div>;
+  }
+
+  if (!detail) {
+    return (
+      <div className="ledger-card space-y-3 p-8">
+        <p className="font-serif text-2xl text-ink">Bill not found</p>
+        <Link href="/" className="btn-secondary">
+          Back to Ledger
+        </Link>
+      </div>
+    );
+  }
+
+  const { bill, debtorAddressRecord, debtorAgentRecord, debtorUsdBalance, debtorBlacklisted } = detail;
+  const face = BigInt(bill.face);
+  const secsToDue = bill.dueAt - nowSec;
+  const secsToPayBy = bill.payBy - nowSec;
+  const isMatured = bill.status === 1 && nowSec > bill.dueAt && nowSec < bill.payBy;
+  const isPastPayBy = bill.status === 1 && nowSec >= bill.payBy;
+  const canDishonor = bill.status === 1 && (bill.authConsumed || isPastPayBy);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+        <Link href="/" className="hover:text-ink">
+          &larr; Back to Ledger
+        </Link>
+        <span className="font-mono">Bill Nonce {bill.nonceHex.slice(0, 18)}...</span>
+      </div>
+
+      {/* Protest Alert Banner (per Claude Brain N3) */}
+      {bill.status === 1 && bill.protestedAt > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#e7c49a] bg-pastel-orangeBg px-5 py-4 text-sm text-pastel-orangeInk">
+          <div>
+            <p className="font-medium">Formal protest for non-payment recorded.</p>
+            <p className="text-xs">
+              Debtor may cure the shortfall and clear this bill by calling Settle before the pay-by deadline (
+              {formatCountdown(secsToPayBy)} left).
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => runRelay("settle")}
+            className="btn-primary py-1.5 text-xs"
+          >
+            Settle Now to Clear
+          </button>
+        </div>
+      )}
+
+      {/* Main Bill Instrument Header */}
+      <section className="ledger-card p-6 sm:p-8">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-hairline pb-6">
+          <div>
+            <p className="font-mono text-[11px] uppercase tracking-widest text-muted">
+              Negotiable EIP-3009 Trade Bill · ERC-721 Instrument
+            </p>
+            <h1 className="mt-2 font-serif text-4xl font-normal tabular-nums text-ink">
+              {formatUsd8(face, 4)} <span className="text-xl text-muted">tUSD8</span>
+            </h1>
+            <p className="mt-1 font-mono text-xs text-muted">Invoice Hash: {bill.invoiceHash.slice(0, 22)}...</p>
+          </div>
+          <div className="flex flex-col items-end gap-2">
+            <StatusBadge
+              status={bill.status}
+              listed={bill.listing.active}
+              protestedAt={bill.protestedAt}
+              activeLineId={bill.activeLineId}
+            />
+            <span className="font-mono text-xs tabular-nums text-muted">
+              {bill.status === 1
+                ? secsToDue > 0
+                  ? `Matures in ${formatCountdown(secsToDue)}`
+                  : secsToPayBy > 0
+                    ? `Collectable now · ${formatCountdown(secsToPayBy)} grace left`
+                    : "Grace window elapsed"
+                : `Resolved at ${new Date(bill.resolvedAt * 1000).toISOString().replace("T", " ").slice(0, 19)} UTC`}
+            </span>
+          </div>
+        </div>
+
+        <div className="mt-6 grid gap-6 md:grid-cols-3">
+          <div>
+            <p className="text-xs font-medium text-muted">Debtor (Promisor)</p>
+            <a
+              href={addressUrl(bill.debtor)}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-1 block font-mono text-xs text-ink underline decoration-hairline underline-offset-4"
+            >
+              {shortAddress(bill.debtor, 10, 6)}
+            </a>
+            <p className="mt-1 font-mono text-[11px] text-muted">
+              Live balance: {formatUsd8(BigInt(debtorUsdBalance), 4)} tUSD8
+              {debtorBlacklisted ? " · BLACKLISTED" : ""}
+            </p>
+            {bill.agentVerified && (
+              <span className="mt-1.5 inline-block rounded-full bg-pastel-greenBg px-2 py-0.5 font-mono text-[10px] text-pastel-greenInk">
+                ERC-8004 Verified #{bill.debtorAgentId}
+              </span>
+            )}
+          </div>
+
+          <div>
+            <p className="text-xs font-medium text-muted">Original Supplier</p>
+            <a
+              href={addressUrl(bill.supplier)}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-1 block font-mono text-xs text-ink underline decoration-hairline underline-offset-4"
+            >
+              {shortAddress(bill.supplier, 10, 6)}
+            </a>
+            <p className="mt-1 text-[11px] text-muted">Initial ERC-721 recipient bound in bill nonce.</p>
+          </div>
+
+          <div>
+            <p className="text-xs font-medium text-muted">Current Bill Holder (Payee at Maturity)</p>
+            <a
+              href={addressUrl(bill.holder)}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-1 block font-mono text-xs text-ink underline decoration-hairline underline-offset-4"
+            >
+              {shortAddress(bill.holder, 10, 6)}
+            </a>
+            <p className="mt-1 font-mono text-[11px] text-muted">
+              {bill.activeLineId !== "0"
+                ? `Held by Treasury via Credit Line #${bill.activeLineId}`
+                : bill.listing.active
+                  ? `Listed at ${formatUsd8(BigInt(bill.listing.price), 4)} tUSD8 (${(
+                      computeDiscountBps(face, BigInt(bill.listing.price)) / 100
+                    ).toFixed(2)}% discount)`
+                  : "Held off-market"}
+            </p>
+          </div>
+        </div>
+
+        {/* Permissionless Settlement / Protest / Dishonor Action Bar */}
+        {bill.status === 1 && (
+          <div className="mt-6 flex flex-wrap items-center gap-2.5 border-t border-hairline pt-6">
+            {isMatured && !bill.authConsumed && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={runKeeperSettleOrProtest}
+                  className="btn-primary"
+                >
+                  {busy === "keeper" ? "Executing..." : "Run Settle (Auto-Protest Fallback)"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => runRelay("protest")}
+                  className="btn-secondary"
+                >
+                  {busy === "protest" ? "Protesting..." : "File Formal Protest"}
+                </button>
+              </>
+            )}
+
+            {canDishonor && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => runRelay("dishonor")}
+                className="btn-danger"
+              >
+                {busy === "dishonor"
+                  ? "Finalizing..."
+                  : bill.authConsumed || bill.protestedAt > 0
+                    ? "Stamp DISHONORED On-Chain"
+                    : "Finalize as Neutral LAPSED"}
+              </button>
+            )}
+
+            {secsToDue > 0 && !bill.authConsumed && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => runDesk("quote")}
+                  className="btn-secondary"
+                >
+                  {busy === "desk-quote" ? "Evaluating..." : "Get AI Desk Underwriting Quote"}
+                </button>
+                {bill.listing.active && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => runDesk("factor")}
+                      className="btn-primary"
+                    >
+                      {busy === "desk-factor" ? "Factoring..." : "Factor via AI Desk"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={handleGaslessDirectBuy}
+                      className="btn-secondary"
+                    >
+                      {busy === "buy" ? "Buying..." : "Buy Directly (Gasless EIP-3009)"}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={handleDebtorCancel}
+                  className="btn-danger ml-auto"
+                >
+                  {busy === "cancel" ? "Canceling..." : "Debtor: Void Authorization"}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {message && (
+          <div
+            role="status"
+            className={`mt-4 flex flex-wrap items-center justify-between gap-2 rounded-md border px-4 py-3 text-xs ${
+              message.kind === "ok"
+                ? "border-hairline bg-pastel-greenBg text-pastel-greenInk"
+                : "border-[#e7c4c4] bg-pastel-redBg text-pastel-redInk"
+            }`}
+          >
+            <span>{message.text}</span>
+            {message.txUrl && (
+              <a href={message.txUrl} target="_blank" rel="noreferrer" className="font-mono underline">
+                View on Aevum Explorer
+              </a>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Underwriting Quote Results + Credit Record Dossier */}
+      <div className="grid gap-6 lg:grid-cols-12">
+        <section className="ledger-card min-w-0 space-y-4 p-6 lg:col-span-6">
+          <p className="font-mono text-[11px] uppercase tracking-widest text-muted">On-Chain Debtor Credit Record</p>
+          <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+            <div className="rounded-md border border-hairline bg-canvas p-3">
+              <p className="text-muted">Honored</p>
+              <p className="mt-1 font-mono text-lg font-medium text-pastel-greenInk">
+                {debtorAddressRecord.settledCount}
+              </p>
+            </div>
+            <div className="rounded-md border border-hairline bg-canvas p-3">
+              <p className="text-muted">Dishonored</p>
+              <p className="mt-1 font-mono text-lg font-medium text-pastel-redInk">
+                {debtorAddressRecord.dishonoredCount}
+              </p>
+            </div>
+            <div className="rounded-md border border-hairline bg-canvas p-3">
+              <p className="text-muted">Lapsed</p>
+              <p className="mt-1 font-mono text-lg font-medium text-muted">{debtorAddressRecord.lapsedCount}</p>
+            </div>
+            <div className="rounded-md border border-hairline bg-canvas p-3">
+              <p className="text-muted">Distinct Suppliers</p>
+              <p className="mt-1 font-mono text-lg font-medium text-ink">
+                {debtorAddressRecord.uniqueSuppliersSettled}
+              </p>
+            </div>
+          </div>
+
+          {debtorAgentRecord && (
+            <p className="font-mono text-[11px] text-muted">
+              ERC-8004 Owner-Keyed Record (#{bill.debtorAgentId}): {debtorAgentRecord.settledCount} settled ·{" "}
+              {debtorAgentRecord.dishonoredCount} dishonored · {debtorAgentRecord.lapsedCount} lapsed
+            </p>
+          )}
+
+          {/* Owner Listing Box */}
+          {bill.status === 1 && secsToDue > 0 && !bill.authConsumed && (
+            <div className="border-t border-hairline pt-4">
+              <p className="text-xs font-medium text-ink">Bill Holder: List for Factoring</p>
+              <div className="mt-2 flex gap-2">
+                <input
+                  type="text"
+                  value={askInput}
+                  onChange={(e) => setAskInput(e.target.value)}
+                  className="field-input font-mono text-xs"
+                  aria-label="Ask price in tUSD8"
+                />
+                <button type="button" disabled={busy !== null} onClick={handleOwnerList} className="btn-secondary whitespace-nowrap text-xs">
+                  {busy === "list" ? "Listing..." : "List Ask Price"}
+                </button>
+              </div>
+              <p className="mt-1 text-[11px] text-muted">
+                Listing closes 5 seconds before maturity so buys cannot race settlement.
+              </p>
+            </div>
+          )}
+        </section>
+
+        <section className="ledger-card min-w-0 space-y-4 p-6 lg:col-span-6">
+          <div className="flex items-center justify-between">
+            <p className="font-mono text-[11px] uppercase tracking-widest text-muted">AI Desk Underwriting Checklist</p>
+            {quote && (
+              <span
+                className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-medium ${
+                  quote.decision === "APPROVE"
+                    ? "bg-pastel-greenBg text-pastel-greenInk"
+                    : "bg-pastel-redBg text-pastel-redInk"
+                }`}
+              >
+                {quote.decision}
+              </span>
+            )}
+          </div>
+
+          {!quote ? (
+            <p className="text-xs text-muted">
+              Click &ldquo;Get AI Desk Underwriting Quote&rdquo; to evaluate every on-chain mandate invariant against
+              Credit Line #{PRIMARY_LINE_ID.toString()}.
+            </p>
+          ) : (
+            <ul className="divide-y divide-hairline text-xs">
+              {quote.checks.map((c) => (
+                <li key={c.rule} className="flex items-start justify-between gap-3 py-2">
+                  <div>
+                    <p className="font-medium text-ink">{c.rule}</p>
+                    <p className="text-muted">{c.detail}</p>
+                  </div>
+                  <span
+                    className={`shrink-0 font-mono text-[11px] font-medium ${
+                      c.pass ? "text-pastel-greenInk" : "text-pastel-redInk"
+                    }`}
+                  >
+                    {c.pass ? "PASS" : "FAIL"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

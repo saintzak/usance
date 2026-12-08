@@ -1,0 +1,22 @@
+name: Sandbox Settlement Keeper
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger best-effort matured bill sweep
+        env:
+          USANCE_APP_URL: ${{ vars.USANCE_APP_URL }}
+        run: |
+          if [ -z "$USANCE_APP_URL" ]; then
+            echo "USANCE_APP_URL repo variable not set; skipping remote sweep."
+            exit 0
+          fi
+          curl -fsS -X POST "${USANCE_APP_URL%/}/api/sandbox" \
+            -H "content-type: application/json" \
+            -d '{"scenario":"sweep_due"}' || echo "Sweep endpoint busy or rate-limited; will retry next cycle."

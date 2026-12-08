@@ -1,0 +1,68 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #f7f6f3;
+  --bg-surface: #ffffff;
+  --ink-primary: #171717;
+  --ink-secondary: #66645e;
+  --border-hairline: #e5e3dd;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+code {
+  overflow-wrap: anywhere;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-specimen {
+  background-color: #fffdfa;
+  border: 1px solid #dcd8ce;
+}
+
+.archival-stamp {
+  display: inline-block;
+  border-width: 1.5px;
+  border-style: solid;
+  padding: 2px 8px;
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  transform: rotate(-4deg);
+}
+
+@layer components {
+  .ledger-card {
+    @apply bg-surface border border-hairline rounded-lg;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-ink px-4 py-2.5 text-sm font-medium text-white transition-transform duration-150 hover:bg-[#2d2d2d] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-md border border-hairline bg-surface px-4 py-2.5 text-sm font-medium text-ink transition-colors duration-150 hover:bg-[#f0eee9] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none;
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-2 rounded-md border border-[#e7c4c4] bg-pastel-redBg px-4 py-2.5 text-sm font-medium text-pastel-redInk transition-colors duration-150 hover:bg-[#f8d7d9] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none;
+  }
+
+  .field-input {
+    @apply w-full rounded-md border border-hairline bg-surface px-3 py-2.5 text-sm text-ink placeholder:text-[#9c9990] focus:border-ink focus:outline-none;
+  }
+}

@@ -19,6 +19,7 @@ contracts/typechain-types/
 web/.next/
 web/out/
 packages/*/dist/
+*.tsbuildinfo
 
 # Logs & OS artifacts
 *.log

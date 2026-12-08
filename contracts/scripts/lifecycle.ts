@@ -1,4 +1,5 @@
 import { ethers } from "hardhat";
+import type { BaseWallet, Contract } from "ethers";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -37,7 +38,7 @@ function loadWalletBundle(): Record<string, { address: string; privateKey: strin
   return JSON.parse(fs.readFileSync(walletPath, "utf8"));
 }
 
-async function ensureNative(funder: ethers.Wallet, recipient: string, minWei: bigint, targetWei: bigint) {
+async function ensureNative(funder: BaseWallet, recipient: string, minWei: bigint, targetWei: bigint) {
   const current = await ethers.provider.getBalance(recipient);
   if (current >= minWei) return null;
   const tx = await funder.sendTransaction({ to: recipient, value: targetWei - current, ...TX_OPTS });
@@ -45,7 +46,7 @@ async function ensureNative(funder: ethers.Wallet, recipient: string, minWei: bi
   return rcpt?.hash ?? tx.hash;
 }
 
-async function ensureUsd(usd: ethers.Contract, funder: ethers.Wallet, recipient: string, minAmt: bigint, targetAmt: bigint) {
+async function ensureUsd(usd: Contract, funder: BaseWallet, recipient: string, minAmt: bigint, targetAmt: bigint) {
   const current: bigint = await usd.balanceOf(recipient);
   if (current >= minAmt) return null;
   const tx = await (usd.connect(funder) as any).transfer(recipient, targetAmt - current, TX_OPTS);
@@ -89,7 +90,7 @@ async function main() {
   await ensureUsd(usd, deployer, treasury.address, 400_000n, 600_000n);
 
   console.log("2. Registering ERC-8004 identities (Desk + Debtor)...");
-  async function registerAgent(wallet: ethers.Wallet, name: string, description: string) {
+  async function registerAgent(wallet: BaseWallet, name: string, description: string) {
     const meta = {
       type: "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",
       name,
@@ -125,7 +126,7 @@ async function main() {
   const now = Number((await ethers.provider.getBlock("latest"))!.timestamp);
   const permitDeadline = now + 7200;
   const permitNonce: bigint = await usd.nonces(treasury.address);
-  const lineCap = 500_000n; // 0.50 tUSD8
+  const lineCap = 5_000_000n; // 5.00 tUSD8 lifetime cap (~257 sandbox runs); treasury balance cycles on settle
   const permitSig = await treasury.signTypedData(
     domain,
     {
@@ -226,10 +227,12 @@ async function main() {
   console.log("Bill #1 settled:", settle1Rcpt.hash);
 
   console.log("5. Bill #2: Separate demo debtor voids via cancelAuthorization -> Provable DISHONORED -> Mandate Refusal...");
-  // Use a dedicated ephemeral debtor for the dishonor proof so sandboxBuyer keeps a clean zero-dishonor record for live Vercel demos.
-  const defaulter = ethers.Wallet.createRandom().connect(ethers.provider);
-  await ensureNative(deployer, defaulter.address, ethers.parseEther("0.015"), ethers.parseEther("0.02"));
-  await ensureUsd(usd, deployer, defaulter.address, 40_000n, 40_000n);
+  // Use a dedicated sandbox defaulter wallet so sandboxBuyer keeps a clean zero-dishonor record for live Vercel demos.
+  const defaulter = bundle.sandboxDefaulter
+    ? new ethers.Wallet(bundle.sandboxDefaulter.privateKey, ethers.provider)
+    : ethers.Wallet.createRandom().connect(ethers.provider);
+  await ensureNative(deployer, defaulter.address, ethers.parseEther("0.02"), ethers.parseEther("0.03"));
+  await ensureUsd(usd, deployer, defaulter.address, 40_000n, 60_000n);
   await (await (usance.connect(treasury) as any).setLineDebtor(lineId, defaulter.address, true, TX_OPTS)).wait();
   const defaulterReg = await registerAgent(
     defaulter,
@@ -237,7 +240,7 @@ async function main() {
     "Ephemeral debtor demonstrating provable EIP-3009 cancelAuthorization dishonor on Aevum Testnet.",
   );
 
-  async function signBillWith(signer: ethers.Wallet, terms: any) {
+  async function signBillWith(signer: BaseWallet, terms: any) {
     const nonce = await usance.billNonce(terms);
     const sig = await signer.signTypedData(
       domain,
