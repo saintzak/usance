@@ -10,10 +10,13 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
     "@usance/sdk": "*",
+    "motion": "^15.0.2",
     "next": "15.5.12",
     "react": "19.1.0",
     "react-dom": "19.1.0",
+    "three": "^0.187.0",
     "viem": "^2.23.15",
     "zod": "^3.24.2"
   },
@@ -21,6 +24,7 @@
     "@types/node": "^22.10.2",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
+    "@types/three": "^0.187.0",
     "autoprefixer": "^10.4.21",
     "postcss": "^8.5.3",
     "tailwindcss": "^3.4.17",

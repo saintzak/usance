@@ -3,10 +3,12 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import { ArrowUpRight, Wallet } from "@phosphor-icons/react";
 import { createPublicClient, http } from "viem";
 import { aevumTestnet, fiatTokenAbi, formatUsd8, shortAddress, TUSD8_ADDRESS, type Address } from "@usance/sdk";
 import { CHAIN_CONFIG, REPO_URL, RPC_URL } from "@/lib/config";
 import { connectBrowserWallet, hasBrowserWallet } from "@/lib/client/wallet";
+import { BytecodeBadge } from "@/components/ui/BytecodeBadge";
 
 const NAV_ITEMS = [
   { href: "/", label: "Ledger" },
@@ -41,7 +43,7 @@ export function ShellHeader() {
   async function handleConnect() {
     setWalletError(null);
     if (!hasBrowserWallet()) {
-      setWalletError("No browser wallet detected. Sandbox Mode works with zero wallet.");
+      setWalletError("No browser wallet detected. One-click Live Sandbox works with zero wallet.");
       return;
     }
     setConnecting(true);
@@ -55,17 +57,25 @@ export function ShellHeader() {
     }
   }
 
+  const isHome = pathname === "/";
+
   return (
-    <header className="sticky top-0 z-30 border-b border-hairline bg-surface/95 backdrop-blur-sm">
+    <header
+      className={`sticky top-0 z-30 bg-[#07382E] text-vault-text ${
+        isHome ? "border-b border-transparent" : "border-b border-white/10"
+      }`}
+    >
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
         <div className="flex items-center gap-6">
-          <Link href="/" className="flex items-center gap-2.5 text-ink">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect x="2" y="3" width="20" height="18" rx="3" stroke="#171717" strokeWidth="1.75" />
-              <path d="M6.5 9H17.5M6.5 13H13.5M6.5 17H11" stroke="#171717" strokeWidth="1.75" strokeLinecap="round" />
-              <circle cx="17" cy="16" r="2.2" fill="#2B5B30" />
-            </svg>
-            <span className="font-serif text-xl font-semibold tracking-tight">Usance</span>
+          <Link href="/" className="group flex items-center gap-2.5 text-white">
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#e6c77e]/45 bg-[#0a4337] shadow-[inset_0_1px_0_rgba(255,255,255,0.16)]">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2.5" y="4" width="19" height="16" rx="2.5" stroke="#E6C77E" strokeWidth="1.75" />
+                <path d="M6.5 9.5H17.5M6.5 13H13M6.5 16.5H10.5" stroke="#F1F7F4" strokeWidth="1.65" strokeLinecap="round" />
+                <circle cx="16.8" cy="15.4" r="2.1" fill="#84EEBF" />
+              </svg>
+            </span>
+            <span className="font-display text-lg font-bold tracking-[-0.02em] text-white">Usance</span>
           </Link>
 
           <nav aria-label="Primary" className="hidden items-center gap-1 sm:flex">
@@ -75,8 +85,10 @@ export function ShellHeader() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
-                    active ? "bg-canvas text-ink" : "text-muted hover:text-ink"
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                    active
+                      ? "border border-white/15 bg-[#0c4a3d] text-white"
+                      : "text-vault-muted hover:bg-white/5 hover:text-white"
                   }`}
                 >
                   {item.label}
@@ -87,27 +99,36 @@ export function ShellHeader() {
         </div>
 
         <div className="flex items-center gap-2.5">
-          <span className="hidden items-center gap-1.5 rounded-md border border-hairline bg-canvas px-2.5 py-1 font-mono text-xs text-muted md:inline-flex">
-            <span className="h-1.5 w-1.5 rounded-full bg-pastel-greenInk" />
+          <span className="hidden items-center gap-1.5 rounded-full border border-white/15 bg-[#08392f] px-3 py-1 font-mono text-[11px] text-[#d6ece2] md:inline-flex">
+            <span className="h-1.5 w-1.5 rounded-full bg-vault-mint" />
             Aevum {CHAIN_CONFIG.chainId}
           </span>
+
+          <BytecodeBadge variant="header" />
 
           <a
             href={REPO_URL}
             target="_blank"
             rel="noreferrer"
-            className="hidden rounded-md px-2.5 py-1.5 text-xs font-medium text-muted hover:text-ink md:inline-flex"
+            className="hidden items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium text-vault-muted transition-colors hover:bg-white/5 hover:text-white md:inline-flex"
           >
             Source
+            <ArrowUpRight size={13} weight="bold" />
           </a>
 
           {account ? (
-            <div className="flex items-center gap-2 rounded-md border border-hairline bg-canvas px-3 py-1.5 font-mono text-xs">
-              <span className="text-ink">{shortAddress(account)}</span>
-              {usdBalance !== null && <span className="text-muted">{usdBalance} tUSD8</span>}
+            <div className="flex items-center gap-2 rounded-full border border-[#84eebf]/35 bg-[#093e33] px-3 py-1.5 font-mono text-xs text-white">
+              <span>{shortAddress(account)}</span>
+              {usdBalance !== null && <span className="text-vault-mint">{usdBalance} tUSD8</span>}
             </div>
           ) : (
-            <button type="button" onClick={handleConnect} disabled={connecting} className="btn-primary py-1.5 text-xs">
+            <button
+              type="button"
+              onClick={handleConnect}
+              disabled={connecting}
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#e6c77e]/45 bg-[#0a4337] px-3.5 py-1.5 text-xs font-semibold text-[#f3e4bd] transition-colors hover:border-[#e6c77e]/80 hover:bg-[#0e5243] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-cobalt disabled:opacity-60"
+            >
+              <Wallet size={14} weight="duotone" className="text-[#e6c77e]" />
               {connecting ? "Connecting..." : "Connect Wallet"}
             </button>
           )}
@@ -115,15 +136,15 @@ export function ShellHeader() {
       </div>
 
       {/* Mobile navigation strip */}
-      <nav aria-label="Mobile Primary" className="flex items-center gap-1 border-t border-hairline px-4 py-2 sm:hidden">
+      <nav aria-label="Mobile Primary" className="flex items-center gap-1 border-t border-white/10 px-4 py-2 sm:hidden">
         {NAV_ITEMS.map((item) => {
           const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
           return (
             <Link
               key={item.href}
               href={item.href}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
-                active ? "bg-canvas text-ink" : "text-muted"
+              className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                active ? "bg-[#0d4d3f] text-white" : "text-vault-muted"
               }`}
             >
               {item.label}
@@ -133,7 +154,7 @@ export function ShellHeader() {
       </nav>
 
       {walletError && (
-        <div className="border-t border-hairline bg-pastel-amberBg px-4 py-2 text-center text-xs text-pastel-amberInk">
+        <div className="border-t border-[#e6c77e]/30 bg-[#1a332b] px-4 py-2 text-center text-xs text-[#f4dfb0]">
           {walletError}
         </div>
       )}

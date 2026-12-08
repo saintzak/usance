@@ -1,19 +1,13 @@
+@import "../styles/tokens.css";
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  --bg-canvas: #f7f6f3;
-  --bg-surface: #ffffff;
-  --ink-primary: #171717;
-  --ink-secondary: #66645e;
-  --border-hairline: #e5e3dd;
-}
-
 html,
 body {
-  background-color: var(--bg-canvas);
-  color: var(--ink-primary);
+  background-color: var(--canvas);
+  color: var(--ink);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
@@ -27,42 +21,106 @@ code {
   font-variant-numeric: tabular-nums;
 }
 
-.paper-specimen {
-  background-color: #fffdfa;
-  border: 1px solid #dcd8ce;
-}
-
-.archival-stamp {
-  display: inline-block;
-  border-width: 1.5px;
-  border-style: solid;
-  padding: 2px 8px;
-  font-family: var(--font-mono), monospace;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  transform: rotate(-4deg);
-}
-
+/* Machined Double-Bezel Surface Architecture */
 @layer components {
+  .bezel-shell {
+    padding: 6px;
+    border-radius: 20px;
+    background: var(--bezel-bg);
+    border: 1px solid var(--bezel-border);
+  }
+
+  .bezel-core {
+    background: var(--surface);
+    border-radius: 14px;
+    border: 1px solid var(--hairline);
+    box-shadow: var(--shadow-card);
+  }
+
   .ledger-card {
-    @apply bg-surface border border-hairline rounded-lg;
-  }
-
-  .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-md bg-ink px-4 py-2.5 text-sm font-medium text-white transition-transform duration-150 hover:bg-[#2d2d2d] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none;
-  }
-
-  .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-md border border-hairline bg-surface px-4 py-2.5 text-sm font-medium text-ink transition-colors duration-150 hover:bg-[#f0eee9] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none;
-  }
-
-  .btn-danger {
-    @apply inline-flex items-center justify-center gap-2 rounded-md border border-[#e7c4c4] bg-pastel-redBg px-4 py-2.5 text-sm font-medium text-pastel-redInk transition-colors duration-150 hover:bg-[#f8d7d9] active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none;
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
   }
 
   .field-input {
-    @apply w-full rounded-md border border-hairline bg-surface px-3 py-2.5 text-sm text-ink placeholder:text-[#9c9990] focus:border-ink focus:outline-none;
+    @apply w-full rounded-xl border border-hairline bg-surface px-3.5 py-2.5 text-sm text-ink placeholder:text-[#7a8d85] transition-colors duration-150 focus:border-[#2443b8] focus:outline-none focus:ring-2 focus:ring-[#2443b8]/20;
+  }
+
+  .archival-stamp {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border-width: 1.8px;
+    border-style: solid;
+    padding: 4px 10px;
+    border-radius: 4px;
+    font-family: var(--font-mono), monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    transform: rotate(-4deg);
+  }
+}
+
+/* Machined Primary Button Specular Sheen */
+.btn-sheen {
+  position: relative;
+  overflow: hidden;
+}
+.btn-sheen::after {
+  content: "";
+  position: absolute;
+  inset: -40% auto -40% -130%;
+  width: 65%;
+  transform: skewX(-22deg);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.24), transparent);
+  pointer-events: none;
+}
+.btn-sheen:hover::after {
+  animation: sheen-pass 700ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
+@keyframes sheen-pass {
+  0% {
+    left: -130%;
+  }
+  100% {
+    left: 165%;
+  }
+}
+
+/* Subtle bottom progress pulse for active transaction button */
+.btn-loading-bar {
+  position: relative;
+  overflow: hidden;
+}
+.btn-loading-bar::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  width: 45%;
+  background: var(--stage-mint);
+  animation: loading-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes loading-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+/* Respect reduced motion globally */
+@media (prefers-reduced-motion: reduce) {
+  .btn-sheen:hover::after,
+  .btn-loading-bar::before {
+    animation: none;
   }
 }

@@ -23,6 +23,7 @@ import {
   USANCE_ADDRESS,
 } from "@/lib/config";
 import { LEGACY_GAS_PRICE, getPublicClient, getServerWalletClient, writeSimulatedLegacy } from "@/lib/server/aevum";
+import { enqueueForAddress } from "@/lib/server/txQueue";
 import { checkRateLimit, extractClientIp } from "@/lib/server/rateLimit";
 
 export const dynamic = "force-dynamic";
@@ -370,23 +371,25 @@ export async function POST(request: Request) {
       let refusalHash: Hex | null = null;
       if (reverted) {
         try {
-          const deskNonce = await publicClient.getTransactionCount({
-            address: deskAgent.account.address,
-            blockTag: "pending",
-          });
-          refusalHash = await deskAgent.client.sendTransaction({
-            account: deskAgent.account,
-            chain: aevumTestnet,
-            to: USANCE_ADDRESS,
-            data: encodeFunctionData({
-              abi: usanceBillsAbi,
-              functionName: "buyWithLine",
-              args: [PRIMARY_LINE_ID, typed.billId, SANDBOX_FACE],
-            }),
-            gas: 220_000n,
-            gasPrice: LEGACY_GAS_PRICE,
-            type: "legacy",
-            nonce: deskNonce,
+          refusalHash = await enqueueForAddress(deskAgent.account.address, async () => {
+            const deskNonce = await publicClient.getTransactionCount({
+              address: deskAgent.account.address,
+              blockTag: "pending",
+            });
+            return deskAgent.client.sendTransaction({
+              account: deskAgent.account,
+              chain: aevumTestnet,
+              to: USANCE_ADDRESS,
+              data: encodeFunctionData({
+                abi: usanceBillsAbi,
+                functionName: "buyWithLine",
+                args: [PRIMARY_LINE_ID, typed.billId, SANDBOX_FACE],
+              }),
+              gas: 300_000n,
+              gasPrice: LEGACY_GAS_PRICE,
+              type: "legacy",
+              nonce: deskNonce,
+            });
           });
           await publicClient.waitForTransactionReceipt({ hash: refusalHash });
         } catch {}

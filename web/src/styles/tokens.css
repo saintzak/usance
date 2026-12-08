@@ -1,0 +1,50 @@
+:root,
+[data-theme="vault"] {
+  /* Sovereign Vault — Rich Swiss Banknote Palette */
+  --canvas: #eef2f0;
+  --surface: #ffffff;
+  --elevated: #f7faf8;
+  --bezel-bg: #e3ebe7;
+  --bezel-border: #cedad4;
+  --hairline: #d5dfda;
+  --hairline-strong: #b8c9c1;
+
+  /* Deep Central-Bank Emerald Vault Stage */
+  --stage-top: #07382e;
+  --stage-mid: #0b4a3a;
+  --stage-bottom: #06322a;
+  --stage-text: #f1f7f4;
+  --stage-muted: #b6d4c8;
+  --stage-mint: #84eebf;
+
+  /* Ink & Primary / Interactive Roles */
+  --ink: #0e1b17;
+  --ink-secondary: #4a5d56;
+  --ink-muted: #5a6e66;
+  --primary: #0b6b4f;
+  --primary-top: #11805f;
+  --primary-border: #08583f;
+  --cobalt: #2443b8;
+  --cobalt-soft: #eef2fd;
+  --brass: #b8862b;
+  --brass-bright: #e6c77e;
+
+  /* Semantic Status (always paired with Phosphor icon + label) */
+  --status-settled: #0f8a5f;
+  --status-settled-bg: #e3f5ee;
+  --status-factored: #2443b8;
+  --status-factored-bg: #e8eefd;
+  --status-dishonored: #c2321f;
+  --status-dishonored-bg: #fceae8;
+  --status-protested: #b76914;
+  --status-protested-bg: #fdf1e2;
+  --status-lapsed: #5e6d77;
+  --status-lapsed-bg: #eceff1;
+  --status-active: #0b6b4f;
+  --status-active-bg: #e7f4ef;
+
+  /* Tinted Emerald Shadows & Motion Tokens */
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 14px 30px -20px rgba(8, 62, 46, 0.28);
+  --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 18px 36px -18px rgba(8, 62, 46, 0.38);
+  --ease-tactile: cubic-bezier(0.2, 0.8, 0.2, 1);
+}

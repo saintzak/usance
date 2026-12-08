@@ -10,6 +10,7 @@ import {
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { aevumTestnet } from "@usance/sdk";
 import { RPC_URL } from "../config";
+import { enqueueForAddress } from "./txQueue";
 
 // Public Foundry/Hardhat default test private keys — strictly refused on live Aevum 44005.
 const FORBIDDEN_PUBLIC_KEYS = new Set([
@@ -38,38 +39,40 @@ export async function writeSimulatedLegacy(
     args?: readonly unknown[];
   },
 ): Promise<Hex> {
-  const publicClient = getPublicClient();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const nonce = await publicClient.getTransactionCount({
-        address: wallet.account.address,
-        blockTag: "pending",
-      });
-      return await wallet.client.writeContract({
-        account: wallet.account,
-        chain: aevumTestnet,
-        address: simRequest.address,
-        abi: simRequest.abi,
-        functionName: simRequest.functionName,
-        args: simRequest.args,
-        nonce,
-        type: "legacy",
-        gasPrice: LEGACY_GAS_PRICE,
-      } as Parameters<WalletClient["writeContract"]>[0]);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isNonceRace = /nonce too low|replacement transaction underpriced|already known/i.test(msg);
-      if (isNonceRace && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 1200));
-        continue;
+  return enqueueForAddress(wallet.account.address, async () => {
+    const publicClient = getPublicClient();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const nonce = await publicClient.getTransactionCount({
+          address: wallet.account.address,
+          blockTag: "pending",
+        });
+        return await wallet.client.writeContract({
+          account: wallet.account,
+          chain: aevumTestnet,
+          address: simRequest.address,
+          abi: simRequest.abi,
+          functionName: simRequest.functionName,
+          args: simRequest.args,
+          nonce,
+          type: "legacy",
+          gasPrice: LEGACY_GAS_PRICE,
+        } as Parameters<WalletClient["writeContract"]>[0]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isNonceRace = /nonce too low|replacement transaction underpriced|already known/i.test(msg);
+        if (isNonceRace && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        if (isNonceRace) {
+          throw new Error("Demo relayer is busy with a concurrent transaction. Please retry in a few seconds.");
+        }
+        throw err;
       }
-      if (isNonceRace) {
-        throw new Error("Demo relayer is busy with a concurrent transaction. Please retry in a few seconds.");
-      }
-      throw err;
     }
-  }
-  throw new Error("Transaction submission failed after retry.");
+    throw new Error("Transaction submission failed after retry.");
+  });
 }
 
 export function getServerAccount(envKey: string): PrivateKeyAccount | null {

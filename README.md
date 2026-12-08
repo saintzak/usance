@@ -58,7 +58,7 @@ If a holder simply forgets to call `settle()` during the collection window (`due
 |---|---|---|
 | Contracts | `contracts/` | `UsanceBills.sol` (Solidity 0.8.24, Shanghai EVM), `IFiatTokenV2_2`, `IIdentityRegistry`, local mocks, unit + 200-step stateful fuzz tests, real Aevum fork test, Shanghai opcode scanner |
 | SDK | `packages/usance-sdk/` | Aevum chain definition, full function/event/error ABIs, deterministic `computeBillNonce()` / `computeBuyNonce()`, salted invoice hashing, schedule validation, chunked 1,000-block log reader, plain-language error mapping |
-| Web App | `web/` | Next.js 15 App Router editorial ledger (`/`), gasless issuer with plain-language EIP-712 prompt translator (`/issue`), live countdown & resolution-proof bill dossier (`/bill/[id]`), autonomous rule-based Factoring Desk console (`/desk`), hardened `/api/relay`, `/api/sandbox`, and `/api/desk` routes |
+| Web App | `web/` | Next.js 15 App Router Sovereign Vault UI with pure Three.js Engraved Silk stage + static poster fallback (`/`), gasless issuer with live Bill Instrument preview & EIP-712 translator (`/issue`), 6-node on-chain lifecycle timeline & resolution-proof bill dossier (`/bill/[id]`), Factoring Desk with Arc Gauges & interactive Discount-Floor Cliff Simulator (`/desk`), per-address nonce queue, NDJSON `/api/sandbox/stream`, cryptographic `/api/verify-bytecode`, plus `/api/relay`, `/api/sandbox`, `/api/desk`, and `/api/ledger` |
 
 ## QDay Aevum integration
 
@@ -67,7 +67,7 @@ If a holder simply forgets to call `settle()` during the collection window (`due
 - **`tUSD8` (`0x456569838f1d43009A91ebA4263147Afd7233483`):** Uses native `FiatTokenV2_2` bytes-signature overloads (`receiveWithAuthorization`, `cancelAuthorization`, `permit`), live `DOMAIN_SEPARATOR()` reads (never cached, proven dynamic on fork), `authorizationState()`, `isBlacklisted()`, and `paused()`.
 - **ERC-8004 Identity Registry (`0xF45E7f39Caba1d2055f613970575a7e7069636Be`):** Integrates `isAuthorizedOrOwner()` and `ownerOf()` with a safe fallback when `identityRegistry == address(0)`, has no code, or reverts. Reputation is keyed by `(agentId, ownerAtDraw)` so buying an identity NFT or rotating approved operators cannot spoof or reset credit history.
 - **1,000-block RPC log cap:** The UI reads structured views (`getBillIds`, `getBill`, `creditLines`, `addressRecords`) directly from the contract and queries event history inside narrow `<= 950`-block windows (`getLogsChunked`).
-- **Source verification disclosure:** Aevum Testnet's block explorer source verifier is currently unavailable (`qday-io/aevum-starter-kit`). Bytecode on `0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465` (`22,988` bytes) was compiled directly from commit `c06747cabc8c447f14a8fead2813f1aa5f177e23` with Solidity `0.8.24`, `evmVersion: "shanghai"`, `viaIR: true`, `optimizer.runs: 200`.
+- **Source & runtime bytecode verification:** Aevum Testnet's block explorer source verifier is currently unavailable (`qday-io/aevum-starter-kit`). Instead, `GET /api/verify-bytecode` fetches live `eth_getCode(0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465)` (`22,988` bytes), verifies **0 non-immutable byte diffs** against commit `c06747cabc8c447f14a8fead2813f1aa5f177e23` (`solc 0.8.24`, `evmVersion: "shanghai"`, `viaIR: true`, `optimizer.runs: 200`), and confirms all 22 immutable slots decode strictly to `tUSD8` and QDay's `ERC-8004` Identity Registry.
 
 ## Security invariants & honest loss bounds
 
@@ -188,6 +188,25 @@ curl -s -X POST http://localhost:3000/api/relay \
   "status": "success"
 }
 ```
+
+### 4. Verify live on-chain bytecode against commit `c06747c` (`GET /api/verify-bytecode`)
+
+```bash
+curl -s http://localhost:3000/api/verify-bytecode
+```
+
+```json
+{
+  "match": true,
+  "immutablesValid": true,
+  "codeBytes": 22988,
+  "diffBytes": 0,
+  "commit": "c06747c",
+  "usanceAddress": "0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465"
+}
+```
+
+> The web UI also streams live per-transaction sandbox progress over `POST /api/sandbox/stream` (`application/x-ndjson`).
 
 ## Business model & adoption path
 
