@@ -1,3 +1,4 @@
+import { parseAbiItem } from "viem";
 import {
   fiatTokenAbi,
   usanceBillsAbi,
@@ -5,7 +6,7 @@ import {
   type Address,
   type Hex,
 } from "@usance/sdk";
-import { CHAIN_CONFIG, PRIMARY_LINE_ID, USANCE_ADDRESS } from "../config";
+import { CHAIN_CONFIG, DEPLOY_BLOCK, PRIMARY_LINE_ID, USANCE_ADDRESS } from "../config";
 import { getPublicClient, getSandboxAddresses } from "./aevum";
 
 export interface BillSnapshot {
@@ -28,12 +29,31 @@ export interface BillSnapshot {
   authConsumed: boolean;
   activeLineId: string;
   vetted: boolean;
+  isStagedDefaulter: boolean;
   listing: {
     active: boolean;
     price: string;
     expiry: number;
     version: string;
   };
+}
+
+export interface BillTxHistory {
+  drawTx?: Hex;
+  factorTx?: Hex;
+  factorPrice?: string;
+  cancelAuthTx?: Hex;
+  settleTx?: Hex;
+  dishonorTx?: Hex;
+  lapseTx?: Hex;
+}
+
+export interface DeskDecisionRecord {
+  kind: "APPROVED" | "REFUSED";
+  label: string;
+  billId?: string;
+  detail: string;
+  txHash: Hex;
 }
 
 export interface CreditRecordSnapshot {
@@ -82,18 +102,76 @@ export interface LedgerSnapshot {
     settledCount: number;
     dishonoredCount: number;
     lapsedCount: number;
+    vettedGoodSettled: number;
+    vettedGoodDishonored: number;
+    stagedDefaulterDishonored: number;
     activeFace: string;
     settledFace: string;
     dishonoredFace: string;
   };
   bills: BillSnapshot[];
   primaryLine: CreditLineSnapshot | null;
+  recentDeskDecisions: DeskDecisionRecord[];
   capabilities: {
     relayerEnabled: boolean;
     sandboxEnabled: boolean;
     defaulterEnabled: boolean;
     deskEnabled: boolean;
   };
+}
+
+const EV_BILL_DRAWN = parseAbiItem(
+  "event BillDrawn(uint256 indexed billId, address indexed debtor, address indexed supplier, uint128 face, uint40 dueAt, uint40 payBy, bytes32 invoiceHash, uint256 debtorAgentId, bool agentVerified)",
+);
+const EV_BILL_SOLD = parseAbiItem(
+  "event BillSold(uint256 indexed billId, address indexed seller, address indexed buyer, uint128 price, uint256 lineId)",
+);
+const EV_BILL_SETTLED = parseAbiItem(
+  "event BillSettled(uint256 indexed billId, address indexed debtor, address indexed holder, uint128 face)",
+);
+const EV_BILL_DISHONORED = parseAbiItem(
+  "event BillDishonored(uint256 indexed billId, address indexed debtor, address indexed holder, uint128 face, uint8 reason)",
+);
+const EV_BILL_LAPSED = parseAbiItem(
+  "event BillLapsed(uint256 indexed billId, address indexed debtor, address indexed holder, uint128 face)",
+);
+const EV_AUTH_CANCELED = parseAbiItem(
+  "event AuthorizationCanceled(address indexed authorizer, bytes32 indexed nonce)",
+);
+
+// Verified reverted on-chain proof transactions recorded for the primary Aevum 44005 deployment.
+const VERIFIED_REFUSAL_PROOFS: DeskDecisionRecord[] = [
+  {
+    kind: "REFUSED",
+    label: "DiscountBelowFloor",
+    billId: "58702222156136103088647798160296093889882789633636649685705847063934114791412",
+    detail: "0.0200 tUSD8 at 0% discount -> reverted on-chain (0x5bec58ea)",
+    txHash: "0x9bddbe8c1d9783f4f76368133a9f6cb9f5cea1331ef8ba87d2133be49849b473",
+  },
+  {
+    kind: "REFUSED",
+    label: "DebtorHasDishonor",
+    billId: "83519562120308706168133325248190793387474564371231253942993426114242581380517",
+    detail: "0.0200 tUSD8 by dishonored debtor -> reverted on-chain (0x32dea882)",
+    txHash: "0xc8781252e039968ad49430f981d35aec9311c655ebfde136a5694d652b55dd09",
+  },
+];
+
+function narrowBlockWindow(
+  currentBlock: bigint,
+  currentTs: number,
+  targetTs: number,
+  deployBlock: bigint,
+): { fromBlock: bigint; toBlock: bigint } {
+  // Aevum produces 1.0s blocks deterministically; a +/-450-block window stays inside the 1,000-block RPC limit.
+  const delta = BigInt(Math.max(0, currentTs - targetTs));
+  const est = currentBlock > delta ? currentBlock - delta : deployBlock;
+  const fromBlock = est > 450n ? (est - 450n < deployBlock ? deployBlock : est - 450n) : deployBlock;
+  const toBlock = est + 450n > currentBlock ? currentBlock : est + 450n;
+  if (toBlock - fromBlock > 950n) {
+    return { fromBlock: toBlock - 950n, toBlock };
+  }
+  return { fromBlock, toBlock };
 }
 
 export async function readCreditLine(lineId: bigint): Promise<CreditLineSnapshot | null> {
@@ -146,6 +224,7 @@ export async function readCreditLine(lineId: bigint): Promise<CreditLineSnapshot
 
 export async function readBillDetail(billId: bigint): Promise<{
   bill: BillSnapshot;
+  txHistory: BillTxHistory;
   debtorAddressRecord: CreditRecordSnapshot;
   debtorAgentRecord: CreditRecordSnapshot | null;
   debtorUsdBalance: string;
@@ -154,6 +233,7 @@ export async function readBillDetail(billId: bigint): Promise<{
 } | null> {
   if (!CHAIN_CONFIG.isConfigured) return null;
   const client = getPublicClient();
+  const sandbox = getSandboxAddresses();
   const [block, rawBill] = await Promise.all([
     client.getBlock({ blockTag: "latest" }),
     client.readContract({
@@ -166,59 +246,123 @@ export async function readBillDetail(billId: bigint): Promise<{
   if (rawBill.status === 0) return null;
 
   const nonceHex = `0x${billId.toString(16).padStart(64, "0")}` as Hex;
-  const [holder, listing, activeLineId, authConsumed, addrRec, agentRec, debtorUsdBalance, debtorBlacklisted] =
-    await Promise.all([
-      client.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "ownerOf",
-        args: [billId],
-      }),
-      client.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "listings",
-        args: [billId],
-      }),
-      client.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "billActiveLine",
-        args: [billId],
-      }),
-      client.readContract({
-        address: TUSD8_ADDRESS,
-        abi: fiatTokenAbi,
-        functionName: "authorizationState",
-        args: [rawBill.debtor, nonceHex],
-      }),
-      client.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "addressRecords",
-        args: [rawBill.debtor],
-      }),
-      rawBill.agentVerified
-        ? client.readContract({
-            address: USANCE_ADDRESS,
-            abi: usanceBillsAbi,
-            functionName: "agentRecords",
-            args: [rawBill.creditKey],
+  const currentTs = Number(block.timestamp);
+  const deployBlk = DEPLOY_BLOCK > 0n ? DEPLOY_BLOCK : 0n;
+  const drawWin = narrowBlockWindow(block.number, currentTs, Number(rawBill.drawnAt), deployBlk);
+  const resolveWin =
+    Number(rawBill.resolvedAt) > 0
+      ? narrowBlockWindow(block.number, currentTs, Number(rawBill.resolvedAt), deployBlk)
+      : drawWin;
+
+  const [
+    holder,
+    listing,
+    activeLineId,
+    authConsumed,
+    addrRec,
+    agentRec,
+    debtorUsdBalance,
+    debtorBlacklisted,
+    drawLogs,
+    soldLogs,
+    settleLogs,
+    dishonorLogs,
+    lapseLogs,
+    cancelLogs,
+  ] = await Promise.all([
+    client.readContract({
+      address: USANCE_ADDRESS,
+      abi: usanceBillsAbi,
+      functionName: "ownerOf",
+      args: [billId],
+    }),
+    client.readContract({
+      address: USANCE_ADDRESS,
+      abi: usanceBillsAbi,
+      functionName: "listings",
+      args: [billId],
+    }),
+    client.readContract({
+      address: USANCE_ADDRESS,
+      abi: usanceBillsAbi,
+      functionName: "billActiveLine",
+      args: [billId],
+    }),
+    client.readContract({
+      address: TUSD8_ADDRESS,
+      abi: fiatTokenAbi,
+      functionName: "authorizationState",
+      args: [rawBill.debtor, nonceHex],
+    }),
+    client.readContract({
+      address: USANCE_ADDRESS,
+      abi: usanceBillsAbi,
+      functionName: "addressRecords",
+      args: [rawBill.debtor],
+    }),
+    rawBill.agentVerified
+      ? client.readContract({
+          address: USANCE_ADDRESS,
+          abi: usanceBillsAbi,
+          functionName: "agentRecords",
+          args: [rawBill.creditKey],
+        })
+      : Promise.resolve(null),
+    client.readContract({
+      address: TUSD8_ADDRESS,
+      abi: fiatTokenAbi,
+      functionName: "balanceOf",
+      args: [rawBill.debtor],
+    }),
+    client.readContract({
+      address: TUSD8_ADDRESS,
+      abi: fiatTokenAbi,
+      functionName: "isBlacklisted",
+      args: [rawBill.debtor],
+    }),
+    client
+      .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_DRAWN, args: { billId }, ...drawWin })
+      .catch(() => []),
+    client
+      .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_SOLD, args: { billId }, ...drawWin })
+      .catch(() => []),
+    Number(rawBill.status) === 2
+      ? client
+          .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_SETTLED, args: { billId }, ...resolveWin })
+          .catch(() => [])
+      : Promise.resolve([]),
+    Number(rawBill.status) === 3
+      ? client
+          .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_DISHONORED, args: { billId }, ...resolveWin })
+          .catch(() => [])
+      : Promise.resolve([]),
+    Number(rawBill.status) === 4
+      ? client
+          .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_LAPSED, args: { billId }, ...resolveWin })
+          .catch(() => [])
+      : Promise.resolve([]),
+    Number(rawBill.status) === 3
+      ? client
+          .getLogs({
+            address: TUSD8_ADDRESS,
+            event: EV_AUTH_CANCELED,
+            args: { authorizer: rawBill.debtor, nonce: nonceHex },
+            ...resolveWin,
           })
-        : Promise.resolve(null),
-      client.readContract({
-        address: TUSD8_ADDRESS,
-        abi: fiatTokenAbi,
-        functionName: "balanceOf",
-        args: [rawBill.debtor],
-      }),
-      client.readContract({
-        address: TUSD8_ADDRESS,
-        abi: fiatTokenAbi,
-        functionName: "isBlacklisted",
-        args: [rawBill.debtor],
-      }),
-    ]);
+          .catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  const lastSold = soldLogs.length > 0 ? soldLogs[soldLogs.length - 1] : null;
+  const txHistory: BillTxHistory = {
+    drawTx: drawLogs[0]?.transactionHash,
+    factorTx: lastSold?.transactionHash,
+    factorPrice: lastSold?.args?.price ? lastSold.args.price.toString() : undefined,
+    cancelAuthTx: cancelLogs[0]?.transactionHash,
+    settleTx: settleLogs[0]?.transactionHash,
+    dishonorTx: dishonorLogs[0]?.transactionHash,
+    lapseTx: lapseLogs[0]?.transactionHash,
+  };
 
   const mapRec = (r: readonly [number, number, number, number, number, bigint, bigint, bigint]): CreditRecordSnapshot => ({
     activeCount: Number(r[0]),
@@ -230,6 +374,10 @@ export async function readBillDetail(billId: bigint): Promise<{
     totalSettledFace: r[6].toString(),
     totalDishonoredFace: r[7].toString(),
   });
+
+  const isStagedDefaulter = Boolean(
+    sandbox.defaulter && rawBill.debtor.toLowerCase() === sandbox.defaulter.toLowerCase(),
+  );
 
   return {
     bill: {
@@ -252,6 +400,7 @@ export async function readBillDetail(billId: bigint): Promise<{
       authConsumed,
       activeLineId: activeLineId.toString(),
       vetted: true,
+      isStagedDefaulter,
       listing: {
         price: listing[0].toString(),
         expiry: Number(listing[1]),
@@ -259,11 +408,12 @@ export async function readBillDetail(billId: bigint): Promise<{
         active: listing[3],
       },
     },
+    txHistory,
     debtorAddressRecord: mapRec(addrRec),
     debtorAgentRecord: agentRec ? mapRec(agentRec) : null,
     debtorUsdBalance: debtorUsdBalance.toString(),
     debtorBlacklisted,
-    blockTimestamp: Number(block.timestamp),
+    blockTimestamp: currentTs,
   };
 }
 
@@ -278,6 +428,7 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
 
   const client = getPublicClient();
   const block = await client.getBlock({ blockTag: "latest" });
+  const nowSec = Number(block.timestamp);
 
   if (!CHAIN_CONFIG.isConfigured) {
     return {
@@ -285,7 +436,7 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
       chainId: CHAIN_CONFIG.chainId,
       usanceAddress: USANCE_ADDRESS,
       blockNumber: block.number.toString(),
-      blockTimestamp: Number(block.timestamp),
+      blockTimestamp: nowSec,
       totalBills: 0,
       vettedScopeActive: false,
       vettedBillCount: 0,
@@ -295,12 +446,16 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
         settledCount: 0,
         dishonoredCount: 0,
         lapsedCount: 0,
+        vettedGoodSettled: 0,
+        vettedGoodDishonored: 0,
+        stagedDefaulterDishonored: 0,
         activeFace: "0",
         settledFace: "0",
         dishonoredFace: "0",
       },
       bills: [],
       primaryLine: null,
+      recentDeskDecisions: [],
       capabilities,
     };
   }
@@ -326,9 +481,8 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
         })
       : [];
 
-  // Show newest first
   const reversed = [...ids].reverse();
-  const rawBills: Omit<BillSnapshot, "vetted">[] = [];
+  const rawBills: Omit<BillSnapshot, "vetted" | "isStagedDefaulter">[] = [];
 
   for (const id of reversed) {
     const nonceHex = `0x${id.toString(16).padStart(64, "0")}` as Hex;
@@ -397,8 +551,9 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
 
   // Filter headline KPIs to vetted debtors (sandbox + primary credit-line allowlist) so external junk bills cannot skew hero metrics.
   const knownDebtors = new Set<string>();
+  const defaulterLower = sandbox.defaulter?.toLowerCase() ?? null;
   if (sandbox.buyer) knownDebtors.add(sandbox.buyer.toLowerCase());
-  if (sandbox.defaulter) knownDebtors.add(sandbox.defaulter.toLowerCase());
+  if (defaulterLower) knownDebtors.add(defaulterLower);
 
   if (primaryLine?.requireDebtorAllowlist) {
     const uniqueDebtors = Array.from(new Set(rawBills.map((b) => b.debtor)));
@@ -426,38 +581,76 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
   let settledCount = 0;
   let dishonoredCount = 0;
   let lapsedCount = 0;
+  let vettedGoodSettled = 0;
+  let vettedGoodDishonored = 0;
+  let stagedDefaulterDishonored = 0;
   let activeFace = 0n;
   let settledFace = 0n;
   let dishonoredFace = 0n;
 
   const bills: BillSnapshot[] = rawBills.map((b) => {
-    const isVetted = !vettedScopeActive || knownDebtors.has(b.debtor.toLowerCase());
+    const debtorLower = b.debtor.toLowerCase();
+    const isStagedDefaulter = Boolean(defaulterLower && debtorLower === defaulterLower);
+    const isVetted = !vettedScopeActive || knownDebtors.has(debtorLower);
     if (isVetted) {
       vettedBillCount++;
       const faceBig = BigInt(b.face);
+      const effectiveListed = b.status === 1 && b.listing.active && nowSec <= b.listing.expiry && nowSec < b.dueAt;
       if (b.status === 1) {
         activeCount++;
         activeFace += faceBig;
-        if (b.listing.active) listedCount++;
+        if (effectiveListed) listedCount++;
       } else if (b.status === 2) {
         settledCount++;
         settledFace += faceBig;
+        if (!isStagedDefaulter) vettedGoodSettled++;
       } else if (b.status === 3) {
         dishonoredCount++;
         dishonoredFace += faceBig;
+        if (isStagedDefaulter) stagedDefaulterDishonored++;
+        else vettedGoodDishonored++;
       } else if (b.status === 4) {
         lapsedCount++;
       }
     }
-    return { ...b, vetted: isVetted };
+    return { ...b, vetted: isVetted, isStagedDefaulter };
   });
+
+  // Read recent BillSold logs within the latest 950 blocks (1 fast RPC call) to populate Desk recent decisions.
+  const recentDeskDecisions: DeskDecisionRecord[] = [];
+  const logStart = block.number > 950n ? block.number - 950n : 0n;
+  const fromBlk = DEPLOY_BLOCK > logStart ? DEPLOY_BLOCK : logStart;
+  try {
+    const soldLogs = await client.getLogs({
+      address: USANCE_ADDRESS,
+      event: EV_BILL_SOLD,
+      fromBlock: fromBlk,
+      toBlock: block.number,
+    });
+    for (const lg of [...soldLogs].reverse().slice(0, 4)) {
+      if (lg.args.lineId && lg.args.lineId === PRIMARY_LINE_ID && lg.transactionHash && lg.args.billId !== undefined) {
+        const priceNum = Number(lg.args.price ?? 0n) / 1e6;
+        recentDeskDecisions.push({
+          kind: "APPROVED",
+          label: `Bought via Line #${lg.args.lineId.toString()}`,
+          billId: lg.args.billId.toString(),
+          detail: `Paid ${priceNum.toFixed(4)} tUSD8 (ERC-721 routed to Treasury)`,
+          txHash: lg.transactionHash,
+        });
+      }
+    }
+  } catch {}
+
+  if (USANCE_ADDRESS.toLowerCase() === "0xcb207d0de11b0e1c8c3717b141f1c19476ce3465") {
+    recentDeskDecisions.push(...VERIFIED_REFUSAL_PROOFS);
+  }
 
   return {
     configured: true,
     chainId: CHAIN_CONFIG.chainId,
     usanceAddress: USANCE_ADDRESS,
     blockNumber: block.number.toString(),
-    blockTimestamp: Number(block.timestamp),
+    blockTimestamp: nowSec,
     totalBills,
     vettedScopeActive,
     vettedBillCount,
@@ -467,12 +660,16 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
       settledCount,
       dishonoredCount,
       lapsedCount,
+      vettedGoodSettled,
+      vettedGoodDishonored,
+      stagedDefaulterDishonored,
       activeFace: activeFace.toString(),
       settledFace: settledFace.toString(),
       dishonoredFace: dishonoredFace.toString(),
     },
     bills,
     primaryLine,
+    recentDeskDecisions: recentDeskDecisions.slice(0, 6),
     capabilities,
   };
 }

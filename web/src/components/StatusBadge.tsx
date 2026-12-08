@@ -5,9 +5,10 @@ interface StatusBadgeProps {
   listed?: boolean;
   protestedAt?: number;
   activeLineId?: string;
+  pastDue?: boolean;
 }
 
-export function StatusBadge({ status, listed, protestedAt, activeLineId }: StatusBadgeProps) {
+export function StatusBadge({ status, listed, protestedAt, activeLineId, pastDue }: StatusBadgeProps) {
   let label = "Unknown";
   let classes = "bg-pastel-stoneBg text-pastel-stoneInk";
 
@@ -21,6 +22,9 @@ export function StatusBadge({ status, listed, protestedAt, activeLineId }: Statu
     } else if (listed) {
       label = "Listed";
       classes = "bg-pastel-blueBg text-pastel-blueInk";
+    } else if (pastDue) {
+      label = "Past Due";
+      classes = "bg-pastel-amberBg text-pastel-amberInk";
     } else {
       label = "Active";
       classes = "bg-pastel-amberBg text-pastel-amberInk";

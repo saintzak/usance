@@ -345,7 +345,7 @@ export default function IssueBillPage() {
         </form>
 
         {/* Plain-Language EIP-712 Signature Translator */}
-        <aside className="ledger-card flex min-w-0 flex-col justify-between space-y-5 p-6 lg:col-span-5">
+        <aside className="ledger-card flex min-w-0 flex-col space-y-5 p-6 lg:col-span-5 lg:self-start">
           <div className="space-y-4">
             <p className="font-mono text-[11px] uppercase tracking-widest text-[#4c4a44]">
               Plain-Language Signature Preview

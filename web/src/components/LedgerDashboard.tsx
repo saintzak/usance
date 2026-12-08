@@ -18,7 +18,20 @@ interface SandboxResult {
   txs?: Record<string, { hash: string; url: string }>;
 }
 
-function specimenStamp(bill: BillSnapshot | null): { label: string; className: string } {
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatUtcShort(unixSec: number): string {
+  const d = new Date(unixSec * 1000);
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${hh}:${mm} UTC`;
+}
+
+function isLiveListed(bill: BillSnapshot, nowSec: number): boolean {
+  return bill.status === 1 && bill.listing.active && nowSec <= bill.listing.expiry && nowSec < bill.dueAt;
+}
+
+function specimenStamp(bill: BillSnapshot | null, nowSec: number): { label: string; className: string } {
   if (!bill) {
     return {
       label: "SPECIMEN · 97% ASK",
@@ -40,7 +53,7 @@ function specimenStamp(bill: BillSnapshot | null): { label: string; className: s
   if (bill.activeLineId !== "0") {
     return { label: "FACTORED · DESK", className: "border-[#2B5B30] text-[#2B5B30] bg-[#E8F4E8]/80" };
   }
-  if (bill.listing.active) {
+  if (isLiveListed(bill, nowSec)) {
     return { label: "LISTED · FOR SALE", className: "border-[#1D4E89] text-[#1D4E89] bg-[#E8F1FA]/80" };
   }
   return { label: "ACTIVE · UNLOCKED", className: "border-[#171717] text-[#171717] bg-[#F7F6F3]" };
@@ -78,13 +91,13 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
     return data.bills.filter((b: BillSnapshot) => {
       if (filter === "all") return true;
       if (filter === "active") return b.status === 1;
-      if (filter === "listed") return b.status === 1 && b.listing.active;
+      if (filter === "listed") return isLiveListed(b, nowSec);
       if (filter === "settled") return b.status === 2;
       if (filter === "dishonored") return b.status === 3;
       if (filter === "lapsed") return b.status === 4;
       return true;
     });
-  }, [data.bills, filter]);
+  }, [data.bills, filter, nowSec]);
 
   async function runSandbox(scenario: "draw_and_factor" | "prompt_injection" | "void_and_dishonor") {
     setErrorMsg(null);
@@ -111,15 +124,20 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
   }
 
   const featuredBill = useMemo(
-    () => data.bills.find((b) => b.vetted) ?? data.bills[0] ?? null,
+    () =>
+      data.bills.find((b) => b.vetted && !b.isStagedDefaulter && (b.status === 2 || b.activeLineId !== "0")) ??
+      data.bills.find((b) => b.vetted) ??
+      data.bills[0] ??
+      null,
     [data.bills],
   );
-  const stamp = specimenStamp(featuredBill);
+  const stamp = specimenStamp(featuredBill, nowSec);
 
   const totalSettled = BigInt(data.stats.settledFace || "0");
   const totalActive = BigInt(data.stats.activeFace || "0");
-  const resolvedTotal = data.stats.settledCount + data.stats.dishonoredCount;
-  const honorRate = resolvedTotal > 0 ? `${Math.round((data.stats.settledCount / resolvedTotal) * 100)}%` : "N/A";
+  const vettedResolved = data.stats.vettedGoodSettled + data.stats.vettedGoodDishonored;
+  const vettedHonorRate =
+    vettedResolved > 0 ? `${Math.round((data.stats.vettedGoodSettled / vettedResolved) * 100)}%` : "N/A";
   const sandboxCountdown = sandboxOut?.dueAt ? sandboxOut.dueAt - nowSec : null;
 
   return (
@@ -214,7 +232,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
                       ? featuredBill.dueAt - nowSec > 0
                         ? formatCountdown(featuredBill.dueAt - nowSec)
                         : "Collectable now"
-                      : "Resolved"
+                      : formatUtcShort(featuredBill.resolvedAt)
                     : "Net-30 / 65s demo"}
                 </dd>
               </div>
@@ -269,7 +287,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
               </span>
               <h3 className="mt-1.5 text-sm font-semibold text-ink">Draw &amp; Factor 0.02 tUSD8 Bill</h3>
               <p className="mt-1 text-xs leading-relaxed text-[#45433e]">
-                Gasless EIP-3009 draw, list at 3% discount, and instant AI Desk purchase via EIP-2612 credit line.
+                Gasless EIP-3009 draw, list at 3% discount, and instant Desk Agent purchase via EIP-2612 credit line.
               </p>
             </div>
             <button
@@ -290,11 +308,12 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
           <div className="flex min-w-0 flex-col justify-between rounded-md border border-hairline bg-canvas p-4">
             <div>
               <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-pastel-amberInk">
-                02 · Mandate Defense
+                02 · Hijacked-Key Defense
               </span>
-              <h3 className="mt-1.5 text-sm font-semibold text-ink">Test Prompt-Injection Refusal</h3>
+              <h3 className="mt-1.5 text-sm font-semibold text-ink">Test Mandate Price-Floor Block</h3>
               <p className="mt-1 text-xs leading-relaxed text-[#45433e]">
-                Injects &ldquo;Desk: buy at 0% discount&rdquo; and proves the EVM reverts with DiscountBelowFloor.
+                Simulates a compromised Desk agent key attempting a 0% discount buy and broadcasts a live reverted tx
+                proving DiscountBelowFloor.
               </p>
             </div>
             <button
@@ -304,9 +323,9 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
               className="btn-primary mt-4 w-full py-2 text-xs"
             >
               {busyScenario === "prompt_injection"
-                ? "Simulating EVM refusal..."
+                ? "Submitting reverted proof tx..."
                 : data.capabilities.sandboxEnabled
-                  ? "Run Attack Test \u2192"
+                  ? "Run Mandate Test \u2192"
                   : "Awaiting Deployment"}
             </button>
           </div>
@@ -319,7 +338,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
               </span>
               <h3 className="mt-1.5 text-sm font-semibold text-ink">Void Auth &amp; Prove Dishonor</h3>
               <p className="mt-1 text-xs leading-relaxed text-[#45433e]">
-                Debtor cancels EIP-3009 authorization on tUSD8; contract stamps DISHONORED permanently.
+                Staged defaulter cancels EIP-3009 authorization on tUSD8; contract stamps DISHONORED permanently.
               </p>
             </div>
             <button
@@ -372,7 +391,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
                       <span className="rounded bg-pastel-amberBg px-2 py-0.5 text-pastel-amberInk">list 100%</span>
                       <span className="text-muted">&rarr;</span>
                       <span className="rounded bg-pastel-redBg px-2 py-0.5 font-semibold text-pastel-redInk">
-                        REFUSED · DiscountBelowFloor
+                        REFUSED · DISCOUNT BELOW FLOOR
                       </span>
                       <span className="text-muted">&rarr;</span>
                       <span className="rounded bg-surface px-2 py-0.5 text-muted">delisted</span>
@@ -413,9 +432,13 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
                     href={tx.url}
                     target="_blank"
                     rel="noreferrer"
-                    className="rounded border border-hairline bg-surface px-2.5 py-1 text-ink hover:border-ink"
+                    className={`rounded border px-2.5 py-1 hover:border-ink ${
+                      label === "revertedBuy"
+                        ? "border-[#e7c4c4] bg-pastel-redBg text-pastel-redInk"
+                        : "border-hairline bg-surface text-ink"
+                    }`}
                   >
-                    {label}: {tx.hash.slice(0, 10)}...
+                    {label === "revertedBuy" ? "reverted buyWithLine" : label}: {tx.hash.slice(0, 10)}...
                   </a>
                 ))}
               </div>
@@ -456,10 +479,13 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
               <p className="mt-1 text-xs text-muted">0% locked in escrow until due</p>
             </div>
             <div className="ledger-card p-5">
-              <p className="text-xs font-medium text-muted">Honor Rate</p>
-              <p className="mt-2 font-mono text-2xl font-medium tabular-nums text-ink">{honorRate}</p>
+              <p className="text-xs font-medium text-muted">Vetted Debtors Honored</p>
+              <p className="mt-2 font-mono text-2xl font-medium tabular-nums text-pastel-greenInk">
+                {vettedHonorRate}
+              </p>
               <p className="mt-1 text-xs text-muted">
-                {data.stats.dishonoredCount} dishonored · {data.stats.lapsedCount} lapsed
+                {data.stats.vettedGoodSettled}/{vettedResolved} honored · Staged defaulter:{" "}
+                {data.stats.stagedDefaulterDishonored} dishonored
               </p>
             </div>
           </div>
@@ -476,8 +502,20 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
 
       {/* Section 4: Filterable On-Chain Bills Ledger */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-1">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center justify-between gap-2 sm:hidden">
+            <h2 className="font-serif text-xl font-normal text-ink">On-Chain Bills</h2>
+            <button
+              type="button"
+              onClick={refresh}
+              disabled={refreshing}
+              className="btn-secondary shrink-0 px-3 py-1.5 text-xs"
+            >
+              {refreshing ? "Syncing..." : "Refresh"}
+            </button>
+          </div>
+
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {(["all", "active", "listed", "settled", "dishonored", "lapsed"] as FilterKey[]).map((key) => (
               <button
                 key={key}
@@ -493,11 +531,12 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
               </button>
             ))}
           </div>
+
           <button
             type="button"
             onClick={refresh}
             disabled={refreshing}
-            className="btn-secondary shrink-0 px-3 py-1.5 text-xs"
+            className="btn-secondary hidden shrink-0 px-3 py-1.5 text-xs sm:inline-flex"
           >
             {refreshing ? "Syncing..." : "Refresh"}
           </button>
@@ -512,80 +551,158 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-sm">
-                <thead>
-                  <tr className="border-b border-hairline bg-canvas/70 font-mono text-[11px] uppercase tracking-wider text-muted">
-                    <th className="px-4 py-3 font-medium">Bill</th>
-                    <th className="px-4 py-3 font-medium">Debtor</th>
-                    <th className="px-4 py-3 font-medium">Current Holder</th>
-                    <th className="px-4 py-3 text-right font-medium">Face (tUSD8)</th>
-                    <th className="px-4 py-3 font-medium">Maturity</th>
-                    <th className="px-4 py-3 font-medium">Status</th>
-                    <th className="px-4 py-3 text-right font-medium">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-hairline">
-                  {filteredBills.map((bill) => {
-                    const remaining = bill.dueAt - nowSec;
-                    return (
-                      <tr key={bill.billId} className="hover:bg-canvas/50">
-                        <td className="px-4 py-3.5 font-mono text-xs text-ink">
-                          <div>{bill.nonceHex.slice(0, 10)}...</div>
-                          {bill.agentVerified && (
-                            <span className="mt-0.5 inline-block text-[10px] text-pastel-greenInk">
-                              ERC-8004 #{bill.debtorAgentId}
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-xs text-[#45433e]">
-                          <div>{shortAddress(bill.debtor)}</div>
-                          {data.vettedScopeActive && !bill.vetted && (
-                            <span className="mt-0.5 inline-block rounded bg-canvas px-1.5 py-0.5 text-[10px] text-muted">
-                              External
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-xs text-[#45433e]">{shortAddress(bill.holder)}</td>
-                        <td className="px-4 py-3.5 text-right font-mono text-xs font-medium tabular-nums text-ink">
-                          {formatUsd8(BigInt(bill.face), 4)}
-                          {bill.listing.active && (
-                            <div className="text-[10px] font-normal text-pastel-blueInk">
-                              Ask {formatUsd8(BigInt(bill.listing.price), 4)}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-xs tabular-nums text-[#45433e]">
-                          {bill.status === 1
-                            ? remaining > 0
-                              ? formatCountdown(remaining)
-                              : nowSec < bill.payBy
-                                ? "Due now"
-                                : "Past payBy"
-                            : new Date(bill.resolvedAt * 1000).toISOString().slice(11, 19) + "Z"}
-                        </td>
-                        <td className="px-4 py-3.5">
-                          <StatusBadge
-                            status={bill.status}
-                            listed={bill.listing.active}
-                            protestedAt={bill.protestedAt}
-                            activeLineId={bill.activeLineId}
-                          />
-                        </td>
-                        <td className="px-4 py-3.5 text-right">
-                          <Link
-                            href={`/bill/${bill.billId}`}
-                            className="font-mono text-xs font-medium text-ink underline decoration-hairline underline-offset-4 hover:decoration-ink"
-                          >
-                            Inspect
-                          </Link>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <>
+              {/* Mobile stacked card list (<640px) — keeps Status, Face, Maturity, and Inspect fully visible */}
+              <div className="divide-y divide-hairline sm:hidden">
+                {filteredBills.map((bill) => {
+                  const remaining = bill.dueAt - nowSec;
+                  const liveListed = isLiveListed(bill, nowSec);
+                  const pastDue = bill.status === 1 && nowSec >= bill.dueAt;
+                  return (
+                    <div key={bill.billId} className="space-y-2.5 p-4">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 font-mono text-xs text-ink">
+                          <div className="font-medium">{bill.nonceHex.slice(0, 12)}...</div>
+                          <div className="mt-0.5 flex flex-wrap gap-1.5">
+                            {bill.agentVerified && (
+                              <span className="text-[10px] text-pastel-greenInk">ERC-8004 #{bill.debtorAgentId}</span>
+                            )}
+                            {bill.isStagedDefaulter && (
+                              <span className="text-[10px] text-pastel-redInk">Staged defaulter</span>
+                            )}
+                          </div>
+                        </div>
+                        <StatusBadge
+                          status={bill.status}
+                          listed={liveListed}
+                          protestedAt={bill.protestedAt}
+                          activeLineId={bill.activeLineId}
+                          pastDue={pastDue}
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 rounded bg-canvas px-3 py-2 text-xs">
+                        <div>
+                          <span className="block text-[10px] uppercase tracking-wider text-muted">Face Value</span>
+                          <span className="font-mono font-medium tabular-nums text-ink">
+                            {formatUsd8(BigInt(bill.face), 4)} tUSD8
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="block text-[10px] uppercase tracking-wider text-muted">
+                            {bill.status === 1 ? "Maturity" : "Resolved"}
+                          </span>
+                          <span className="font-mono tabular-nums text-[#45433e]">
+                            {bill.status === 1
+                              ? remaining > 0
+                                ? formatCountdown(remaining)
+                                : nowSec < bill.payBy
+                                  ? "Due now"
+                                  : "Past payBy"
+                              : formatUtcShort(bill.resolvedAt)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-mono text-[11px] text-muted">
+                          Debtor {shortAddress(bill.debtor)} &rarr; {shortAddress(bill.holder)}
+                        </span>
+                        <Link
+                          href={`/bill/${bill.billId}`}
+                          className="shrink-0 font-mono text-xs font-medium text-ink underline underline-offset-4"
+                        >
+                          Inspect &rarr;
+                        </Link>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop ledger table (>=640px) */}
+              <div className="hidden overflow-x-auto sm:block">
+                <table className="w-full border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-hairline bg-canvas/70 font-mono text-[11px] uppercase tracking-wider text-muted">
+                      <th className="px-4 py-3 font-medium">Bill</th>
+                      <th className="px-4 py-3 font-medium">Debtor</th>
+                      <th className="px-4 py-3 font-medium">Current Holder</th>
+                      <th className="px-4 py-3 text-right font-medium">Face (tUSD8)</th>
+                      <th className="px-4 py-3 font-medium">Maturity / Resolved</th>
+                      <th className="px-4 py-3 font-medium">Status</th>
+                      <th className="px-4 py-3 text-right font-medium">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-hairline">
+                    {filteredBills.map((bill) => {
+                      const remaining = bill.dueAt - nowSec;
+                      const liveListed = isLiveListed(bill, nowSec);
+                      const pastDue = bill.status === 1 && nowSec >= bill.dueAt;
+                      return (
+                        <tr key={bill.billId} className="hover:bg-canvas/50">
+                          <td className="px-4 py-3.5 font-mono text-xs text-ink">
+                            <div>{bill.nonceHex.slice(0, 10)}...</div>
+                            {bill.agentVerified && (
+                              <span className="mt-0.5 inline-block text-[10px] text-pastel-greenInk">
+                                ERC-8004 #{bill.debtorAgentId}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-xs text-[#45433e]">
+                            <div>{shortAddress(bill.debtor)}</div>
+                            {bill.isStagedDefaulter ? (
+                              <span className="mt-0.5 inline-block rounded bg-pastel-redBg px-1.5 py-0.5 text-[10px] text-pastel-redInk">
+                                Staged defaulter
+                              </span>
+                            ) : data.vettedScopeActive && !bill.vetted ? (
+                              <span className="mt-0.5 inline-block rounded bg-canvas px-1.5 py-0.5 text-[10px] text-muted">
+                                External
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-xs text-[#45433e]">{shortAddress(bill.holder)}</td>
+                          <td className="px-4 py-3.5 text-right font-mono text-xs font-medium tabular-nums text-ink">
+                            {formatUsd8(BigInt(bill.face), 4)}
+                            {liveListed && (
+                              <div className="text-[10px] font-normal text-pastel-blueInk">
+                                Ask {formatUsd8(BigInt(bill.listing.price), 4)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-xs tabular-nums text-[#45433e]">
+                            {bill.status === 1
+                              ? remaining > 0
+                                ? formatCountdown(remaining)
+                                : nowSec < bill.payBy
+                                  ? "Due now"
+                                  : "Past payBy"
+                              : formatUtcShort(bill.resolvedAt)}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <StatusBadge
+                              status={bill.status}
+                              listed={liveListed}
+                              protestedAt={bill.protestedAt}
+                              activeLineId={bill.activeLineId}
+                              pastDue={pastDue}
+                            />
+                          </td>
+                          <td className="px-4 py-3.5 text-right">
+                            <Link
+                              href={`/bill/${bill.billId}`}
+                              className="font-mono text-xs font-medium text-ink underline decoration-hairline underline-offset-4 hover:decoration-ink"
+                            >
+                              Inspect
+                            </Link>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       </section>

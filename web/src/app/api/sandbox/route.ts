@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { NextResponse } from "next/server";
+import { encodeFunctionData } from "viem";
 import { z } from "zod";
 import {
   AEVUM_CHAIN_ID,
   TUSD8_ADDRESS,
+  aevumTestnet,
   buildBillTypedData,
   buildCancelTypedData,
   computeSaltedInvoiceHash,
@@ -11,6 +13,7 @@ import {
   toPlainError,
   txUrl,
   usanceBillsAbi,
+  type Address,
   type Hex,
 } from "@usance/sdk";
 import {
@@ -19,7 +22,7 @@ import {
   SANDBOX_DEBTOR_AGENT_ID,
   USANCE_ADDRESS,
 } from "@/lib/config";
-import { getPublicClient, getServerWalletClient, writeSimulatedLegacy } from "@/lib/server/aevum";
+import { LEGACY_GAS_PRICE, getPublicClient, getServerWalletClient, writeSimulatedLegacy } from "@/lib/server/aevum";
 import { checkRateLimit, extractClientIp } from "@/lib/server/rateLimit";
 
 export const dynamic = "force-dynamic";
@@ -142,53 +145,59 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Sandbox demo wallets are not configured on this server." }, { status: 503 });
     }
 
-    // Piggy-backed settlement sweep: finalize up to 4 matured/expired sandbox bills so the closed loop never leaks.
+    // Piggy-backed settlement sweep: finalize up to 6 matured/expired bills across sandboxBuyer and sandboxDefaulter.
     const sweepBlock = await publicClient.getBlock({ blockTag: "latest" });
     const sweepNow = Number(sweepBlock.timestamp);
+    const defaulterForSweep = getServerWalletClient("SANDBOX_DEFAULTER_PRIVATE_KEY");
+    const sweepDebtors: Address[] = [buyer.account.address];
+    if (defaulterForSweep) sweepDebtors.push(defaulterForSweep.account.address);
     let sweptCount = 0;
     try {
-      const debtorIds = await publicClient.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "getDebtorBillIds",
-        args: [buyer.account.address],
-      });
-      const recentIds = [...debtorIds].slice(-8).reverse();
-      for (const oldId of recentIds) {
-        if (sweptCount >= 4) break;
-        const oldBill = await publicClient.readContract({
+      for (const debtorAddr of sweepDebtors) {
+        if (sweptCount >= 6) break;
+        const debtorIds = await publicClient.readContract({
           address: USANCE_ADDRESS,
           abi: usanceBillsAbi,
-          functionName: "getBill",
-          args: [oldId],
+          functionName: "getDebtorBillIds",
+          args: [debtorAddr],
         });
-        if (Number(oldBill.status) !== 1) continue;
-        if (sweepNow > Number(oldBill.dueAt) && sweepNow < Number(oldBill.payBy)) {
-          try {
-            const sim = await publicClient.simulateContract({
-              account: relayer.account,
-              address: USANCE_ADDRESS,
-              abi: usanceBillsAbi,
-              functionName: "settle",
-              args: [oldId],
-            });
-            const h = await writeSimulatedLegacy(relayer, sim.request);
-            await publicClient.waitForTransactionReceipt({ hash: h });
-            sweptCount++;
-          } catch {}
-        } else if (sweepNow >= Number(oldBill.payBy)) {
-          try {
-            const sim = await publicClient.simulateContract({
-              account: relayer.account,
-              address: USANCE_ADDRESS,
-              abi: usanceBillsAbi,
-              functionName: "dishonor",
-              args: [oldId],
-            });
-            const h = await writeSimulatedLegacy(relayer, sim.request);
-            await publicClient.waitForTransactionReceipt({ hash: h });
-            sweptCount++;
-          } catch {}
+        const recentIds = [...debtorIds].slice(-8).reverse();
+        for (const oldId of recentIds) {
+          if (sweptCount >= 6) break;
+          const oldBill = await publicClient.readContract({
+            address: USANCE_ADDRESS,
+            abi: usanceBillsAbi,
+            functionName: "getBill",
+            args: [oldId],
+          });
+          if (Number(oldBill.status) !== 1) continue;
+          if (sweepNow > Number(oldBill.dueAt) && sweepNow < Number(oldBill.payBy)) {
+            try {
+              const sim = await publicClient.simulateContract({
+                account: relayer.account,
+                address: USANCE_ADDRESS,
+                abi: usanceBillsAbi,
+                functionName: "settle",
+                args: [oldId],
+              });
+              const h = await writeSimulatedLegacy(relayer, sim.request);
+              await publicClient.waitForTransactionReceipt({ hash: h });
+              sweptCount++;
+            } catch {}
+          } else if (sweepNow >= Number(oldBill.payBy)) {
+            try {
+              const sim = await publicClient.simulateContract({
+                account: relayer.account,
+                address: USANCE_ADDRESS,
+                abi: usanceBillsAbi,
+                functionName: "dishonor",
+                args: [oldId],
+              });
+              const h = await writeSimulatedLegacy(relayer, sim.request);
+              await publicClient.waitForTransactionReceipt({ hash: h });
+              sweptCount++;
+            } catch {}
+          }
         }
       }
     } catch {}
@@ -357,6 +366,32 @@ export async function POST(request: Request) {
         refusalReason = toPlainError(simErr);
       }
 
+      // Broadcast an intentional reverted transaction with fixed gas so judges can verify status=0 on Aevum Explorer.
+      let refusalHash: Hex | null = null;
+      if (reverted) {
+        try {
+          const deskNonce = await publicClient.getTransactionCount({
+            address: deskAgent.account.address,
+            blockTag: "pending",
+          });
+          refusalHash = await deskAgent.client.sendTransaction({
+            account: deskAgent.account,
+            chain: aevumTestnet,
+            to: USANCE_ADDRESS,
+            data: encodeFunctionData({
+              abi: usanceBillsAbi,
+              functionName: "buyWithLine",
+              args: [PRIMARY_LINE_ID, typed.billId, SANDBOX_FACE],
+            }),
+            gas: 220_000n,
+            gasPrice: LEGACY_GAS_PRICE,
+            type: "legacy",
+            nonce: deskNonce,
+          });
+          await publicClient.waitForTransactionReceipt({ hash: refusalHash });
+        } catch {}
+      }
+
       // Clean up the rejected 0%-discount listing so the ledger shows Refused + Delisted.
       let delistHash: Hex | null = null;
       try {
@@ -398,6 +433,7 @@ export async function POST(request: Request) {
         txs: {
           draw: { hash: drawHash, url: txUrl(drawHash) },
           list: { hash: listHash, url: txUrl(listHash) },
+          ...(refusalHash ? { revertedBuy: { hash: refusalHash, url: txUrl(refusalHash) } } : {}),
           ...(delistHash ? { delist: { hash: delistHash, url: txUrl(delistHash) } } : {}),
         },
       });

@@ -35,8 +35,12 @@
       "totalCap": "5000000",
       "maxBillFace": "100000",
       "maxDebtorExposure": "200000",
+      "maxTerm": 86400,
+      "expiry": 1799329522,
       "minDiscountBps": 300,
+      "minDistinctSuppliers": 0,
       "requireZeroDishonor": true,
+      "requireVerifiedAgent": false,
       "requireDebtorAllowlist": true
     }
   },
@@ -44,7 +48,7 @@
     "bill1Id": "39039366263173352503846750767019772137442524246140467437164563099205158501810",
     "bill1DrawTx": "0xaab8816d5c1ba9b18c9ede2833755efe60a477aec14950ec4534d52651a62f68",
     "bill1ListTx": "0x623501ddd1faa4d1f3a8dd5f35b47fb60cf3f65454343f101bea3b532aa04a11",
-    "bill1PromptInjectionRefusal": "ProviderError: execution reverted",
+    "bill1PromptInjectionRefusal": "DiscountBelowFloor(50000, 48500)",
     "bill1DeskBuyTx": "0x3eb3b9d4bb3e1f9b9091306bb903bf4ebbbcc6b069ae8c33a925ad7007477339",
     "bill1SettleTx": "0xcc7ba4c60ac97b4afc7a302dd0bafbcad1b863cf6a993429ba247ddfe97f979f",
     "bill2Id": "85916268866342766713693467874950234726827503864790883990965577895630092241897",
@@ -53,6 +57,20 @@
     "bill2DishonorTx": "0xd4cc84d7dcc2e4c5792aa5d2615e2deb77779538d5e285c0a9cc20071b0bd04e",
     "bill3Id": "94315485997872373472571110774503318952494569639210147698061654157585157653233",
     "bill3DrawTx": "0x2a30de955a00fd4dd0180b1da93ef926fdedcfe4b369579845a9e147ef6c1f2a",
-    "bill3PostDishonorRefusal": "ProviderError: execution reverted"
-  }
+    "bill3PostDishonorRefusal": "DebtorHasDishonor() [0x32dea882]",
+    "discountFloorRefusalBillId": "58702222156136103088647798160296093889882789633636649685705847063934114791412",
+    "discountFloorRefusalError": "DiscountBelowFloor(20000, 19400) [0x5bec58ea]",
+    "discountFloorRefusalRevertTx": "0x9bddbe8c1d9783f4f76368133a9f6cb9f5cea1331ef8ba87d2133be49849b473",
+    "discountFloorRefusalStatus": "reverted",
+    "postDishonorRefusalBillId": "83519562120308706168133325248190793387474564371231253942993426114242581380517",
+    "postDishonorRefusalError": "DebtorHasDishonor() [0x32dea882]",
+    "postDishonorRefusalRevertTx": "0xc8781252e039968ad49430f981d35aec9311c655ebfde136a5694d652b55dd09",
+    "postDishonorRefusalStatus": "reverted",
+    "discountFloorRefusalDrawTx": "0x037669325fd0687d37813d5041a09664dd1cb0271c06805473d0dc6fefc525cc",
+    "discountFloorRefusalListTx": "0x67e80e1766b14da8a22e8f57f22d7038cc24b3bbdba4d3bf48890c2d8ebc4005",
+    "discountFloorRefusalDelistTx": "0x177542bc321375555b6e8ed89d12048695e3f396ab16f101ca13d8fe0bbb144b",
+    "postDishonorRefusalDrawTx": "0x00acf52123778bdf8ae24868f08bc6453989404cd2a83c26816d6d45e1d45b63",
+    "postDishonorRefusalListTx": "0x3810f92bf1574c81c2c0c470f11b24421849572d09cbb49991a78deafdb47e0c"
+  },
+  "sourceCommit": "c06747cabc8c447f14a8fead2813f1aa5f177e23"
 }

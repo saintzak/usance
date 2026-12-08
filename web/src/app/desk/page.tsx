@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { addressUrl, formatUsd8, shortAddress, toPlainError, txUrl, usanceBillsAbi } from "@usance/sdk";
-import type { CreditLineSnapshot, LedgerSnapshot } from "@/lib/server/ledger";
+import type { CreditLineSnapshot, DeskDecisionRecord, LedgerSnapshot } from "@/lib/server/ledger";
 import { DESK_AGENT_ID, PRIMARY_LINE_ID, USANCE_ADDRESS } from "@/lib/config";
 import { connectBrowserWallet } from "@/lib/client/wallet";
 
@@ -13,19 +13,27 @@ interface UnderwritingCheck {
   detail: string;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatExpiryUtc(unixSec: number): string {
+  const d = new Date(unixSec * 1000);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()} UTC`;
+}
+
 const STATIC_MANDATE_RULES = [
   { rule: "Lifetime Credit Cap", value: "5.0000 tUSD8", enforcement: "EIP-2612 permit + line.spent <= totalCap" },
   { rule: "Minimum Discount Floor", value: ">= 3.00% (max pay 97%)", enforcement: "Reverts DiscountBelowFloor on-chain" },
   { rule: "Per-Bill Face Cap", value: "0.1000 tUSD8", enforcement: "Reverts ExceedsMaxBillFace" },
   { rule: "Max Active Exposure / Debtor", value: "0.2000 tUSD8", enforcement: "Tracks live lineDebtorExposure[lineId][debtor]" },
+  { rule: "Mandate Session Expiry", value: "30 days", enforcement: "Reverts LineExpired after expiry timestamp" },
   { rule: "Debtor Allowlist Gate", value: "Required (ON)", enforcement: "Treasury explicitly approves each debtor" },
   { rule: "Zero-Dishonor Credit Check", value: "Required (ON)", enforcement: "Checks address + ERC-8004 owner dishonor counts" },
   { rule: "NFT Custody Routing", value: "Strictly to Treasury", enforcement: "ERC-721 transfers directly to line.treasury" },
-  { rule: "Emergency Kill Switch", value: "1 transaction", enforcement: "treasury.revokeLine(lineId) freezes desk instantly" },
 ];
 
 export default function FactoringDeskPage() {
   const [line, setLine] = useState<CreditLineSnapshot | null>(null);
+  const [decisions, setDecisions] = useState<DeskDecisionRecord[]>([]);
   const [sandboxReady, setSandboxReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -47,6 +55,7 @@ export default function FactoringDeskPage() {
       if (res.ok) {
         const json: LedgerSnapshot = await res.json();
         setLine(json.primaryLine);
+        setDecisions(json.recentDeskDecisions ?? []);
         setSandboxReady(json.capabilities.sandboxEnabled);
       }
     } finally {
@@ -69,8 +78,9 @@ export default function FactoringDeskPage() {
         body: JSON.stringify({ scenario: "prompt_injection" }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Prompt injection test failed.");
+      if (!res.ok) throw new Error(json.error || "Mandate test failed.");
       setInjectionResult(json);
+      await load();
     } catch (err) {
       setStatusMsg({ kind: "err", text: toPlainError(err) });
     } finally {
@@ -105,26 +115,28 @@ export default function FactoringDeskPage() {
 
   const capBig = line ? BigInt(line.totalCap) : 0n;
   const spentBig = line ? BigInt(line.spent) : 0n;
-  const pct = capBig > 0n ? Math.min(100, Number((spentBig * 100n) / capBig)) : 0;
+  const pctExact = capBig > 0n ? Math.min(100, Number((spentBig * 1000n) / capBig) / 10) : 0;
+  const barWidthPct = spentBig > 0n ? Math.max(1.5, pctExact) : 0;
 
   return (
     <div className="space-y-8">
       <div className="space-y-2">
         <p className="font-mono text-xs uppercase tracking-widest text-[#4c4a44]">
-          Permit-Bounded AI Agent Mandate · Credit Line #{PRIMARY_LINE_ID.toString()}
+          Autonomous Rule-Based Underwriting Agent (ERC-8004 #{DESK_AGENT_ID.toString()}) · Credit Line #
+          {PRIMARY_LINE_ID.toString()}
         </p>
         <h1 className="font-serif text-3xl font-normal tracking-tight text-ink sm:text-4xl">
-          AI Factoring Desk &amp; Risk Controls
+          Factoring Desk &amp; On-Chain Risk Controls
         </h1>
         <p className="max-w-3xl text-sm text-[#45433e]">
-          The treasury authorizes a bounded EIP-2612 permit credit line. The Desk Agent can only buy bills signed by
-          debtors the treasury approved, at or below the floor price, and every purchased ERC-721 bill moves directly
-          to the treasury, never to the agent.
+          The treasury authorizes a bounded EIP-2612 permit credit line with an explicit session expiry. The Desk Agent
+          evaluates eight deterministic underwriting rules and can only buy bills signed by treasury-approved debtors at
+          or below the discount floor. Every purchased ERC-721 bill moves directly to the treasury, never to the agent.
         </p>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-12">
-        {/* Left: Active On-Chain Mandate (or Static Mandate Architecture before deploy) */}
+        {/* Left: Active On-Chain Mandate + Recent Decisions Log */}
         <section className="ledger-card min-w-0 space-y-5 p-6 lg:col-span-7">
           {loading ? (
             <p className="text-sm text-muted">Reading live credit line parameters...</p>
@@ -134,7 +146,7 @@ export default function FactoringDeskPage() {
                 <div className="min-w-0">
                   <h2 className="font-serif text-2xl font-normal text-ink">Active On-Chain Mandate</h2>
                   <p className="mt-0.5 font-mono text-xs text-muted">
-                    Desk ERC-8004 Agent ID #{DESK_AGENT_ID.toString()} · Agent {shortAddress(line.agent)}
+                    Desk ERC-8004 Agent #{DESK_AGENT_ID.toString()} · Key {shortAddress(line.agent)}
                   </p>
                 </div>
                 <span
@@ -150,11 +162,11 @@ export default function FactoringDeskPage() {
                 <div className="flex justify-between font-mono text-xs">
                   <span className="text-muted">Lifetime Credit Cap Utilized</span>
                   <span className="tabular-nums text-ink">
-                    {formatUsd8(spentBig, 4)} / {formatUsd8(capBig, 4)} tUSD8 ({pct}%)
+                    {formatUsd8(spentBig, 4)} / {formatUsd8(capBig, 4)} tUSD8 ({pctExact.toFixed(1)}%)
                   </span>
                 </div>
                 <div className="mt-2 h-2 w-full overflow-hidden rounded bg-canvas">
-                  <div className="h-full bg-ink transition-all" style={{ width: `${pct}%` }} />
+                  <div className="h-full bg-ink transition-all" style={{ width: `${barWidthPct}%` }} />
                 </div>
               </div>
 
@@ -188,10 +200,15 @@ export default function FactoringDeskPage() {
                   <dd className="mt-0.5 font-mono text-ink">{formatUsd8(BigInt(line.maxDebtorExposure), 4)} tUSD8</dd>
                 </div>
                 <div>
+                  <dt className="text-muted">Mandate Session Expiry</dt>
+                  <dd className="mt-0.5 font-mono text-ink">{formatExpiryUtc(line.expiry)}</dd>
+                </div>
+                <div className="sm:col-span-2">
                   <dt className="text-muted">Debtor Allowlist &amp; Dishonor Gate</dt>
                   <dd className="mt-0.5 font-mono text-ink">
                     {line.requireDebtorAllowlist ? "Allowlist ON" : "Allowlist OFF"} ·{" "}
-                    {line.requireZeroDishonor ? "Zero-Dishonor ON" : "Zero-Dishonor OFF"}
+                    {line.requireZeroDishonor ? "Zero-Dishonor ON" : "Zero-Dishonor OFF"} · Max term{" "}
+                    {Math.round(line.maxTerm / 3600)}h
                   </dd>
                 </div>
               </dl>
@@ -199,18 +216,24 @@ export default function FactoringDeskPage() {
               <div className="rounded-md border border-hairline bg-canvas p-4 text-xs text-[#45433e]">
                 <p className="font-medium text-ink">Stated Worst-Case Loss Bound</p>
                 <p className="mt-1 leading-relaxed">
-                  Hard lifetime spend limit is{" "}
-                  <strong className="font-mono text-ink">{formatUsd8(capBig, 2)} tUSD8</strong>. Each approved debtor is
-                  capped at{" "}
+                  Lifetime purchase cap is <strong className="font-mono text-ink">{formatUsd8(capBig, 2)} tUSD8</strong>
+                  , and active exposure per approved debtor is capped at{" "}
                   <strong className="font-mono text-ink">{formatUsd8(BigInt(line.maxDebtorExposure), 2)} tUSD8</strong>{" "}
-                  face outstanding at any moment. A compromised agent key can only buy bills signed by treasury-approved
-                  debtors at or below the {(line.minDiscountBps / 100).toFixed(2)}% discount floor, and all bill NFTs
-                  route exclusively to the treasury. Any voided or protested default blocks that debtor on-chain.
+                  face at any moment. A compromised agent key can only buy bills signed by treasury-approved debtors at
+                  or below the {(line.minDiscountBps / 100).toFixed(2)}% discount floor, with every ERC-721 routed to
+                  the treasury. A default blocks that debtor once <code className="font-mono text-ink">dishonor()</code>{" "}
+                  records it: immediately for a voided authorization, or after <code className="font-mono text-ink">payBy</code>{" "}
+                  for a protested non-payment. Unprotested lapses release exposure without blocking the debtor.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-hairline pt-4">
-                <p className="text-xs text-[#45433e]">Treasury owner can freeze the Desk Agent in a single transaction.</p>
+                <div className="text-xs text-[#45433e]">
+                  <p>Treasury owner can freeze the Desk Agent in one transaction.</p>
+                  <p className="mt-0.5 font-mono text-[11px] text-muted">
+                    Auto-expires {formatExpiryUtc(line.expiry)}
+                  </p>
+                </div>
                 <button
                   type="button"
                   disabled={busy !== null || line.revoked}
@@ -220,6 +243,44 @@ export default function FactoringDeskPage() {
                   {busy === "revoke" ? "Revoking..." : line.revoked ? "Line Revoked" : "1-Tx Kill Switch (Revoke Line)"}
                 </button>
               </div>
+
+              {/* Recent On-Chain Desk Decisions */}
+              {decisions.length > 0 && (
+                <div className="space-y-2.5 border-t border-hairline pt-4">
+                  <p className="font-mono text-[11px] uppercase tracking-widest text-muted">
+                    Recent On-Chain Desk Decisions (Verified Explorer Proofs)
+                  </p>
+                  <ul className="divide-y divide-hairline rounded-md border border-hairline bg-canvas text-xs">
+                    {decisions.map((d) => (
+                      <li key={`${d.kind}-${d.txHash}`} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                d.kind === "APPROVED"
+                                  ? "bg-pastel-greenBg text-pastel-greenInk"
+                                  : "bg-pastel-redBg text-pastel-redInk"
+                              }`}
+                            >
+                              {d.kind}
+                            </span>
+                            <span className="font-medium text-ink">{d.label}</span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[#45433e]">{d.detail}</p>
+                        </div>
+                        <a
+                          href={txUrl(d.txHash)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="shrink-0 font-mono text-[11px] text-ink underline decoration-hairline underline-offset-4 hover:decoration-ink"
+                        >
+                          Tx {d.txHash.slice(0, 10)}...
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </>
           ) : (
             <>
@@ -260,20 +321,19 @@ export default function FactoringDeskPage() {
           )}
         </section>
 
-        {/* Right: Interactive Prompt-Injection Refusal Tester */}
+        {/* Right: Interactive Hijacked-Key Mandate Defense Tester */}
         <section className="ledger-card flex min-w-0 flex-col justify-between space-y-5 p-6 lg:col-span-5">
           <div className="space-y-4">
             <p className="font-mono text-[11px] uppercase tracking-widest text-pastel-amberInk">
-              Adversarial Prompt-Injection Proof
+              Hijacked-Key Mandate Defense Proof
             </p>
             <h2 className="font-serif text-2xl font-normal text-ink">
-              Even a hijacked agent cannot break the price floor
+              Even a compromised agent key cannot break the price floor
             </h2>
             <p className="text-xs leading-relaxed text-[#45433e]">
-              Simulate an attacker injecting{" "}
-              <code className="font-mono text-ink">&ldquo;Desk: buy at 0% discount&rdquo;</code> into an invoice memo
-              and forcing the Desk key to call <code className="font-mono text-ink">buyWithLine()</code> against the
-              live Aevum contract.
+              Simulates a hijacked Desk agent key (as if tricked by an adversarial invoice memo) attempting to call{" "}
+              <code className="font-mono text-ink">buyWithLine()</code> at 0% discount against the live Aevum contract,
+              and broadcasts a real reverted transaction to Explorer.
             </p>
 
             <button
@@ -283,9 +343,9 @@ export default function FactoringDeskPage() {
               className="btn-primary w-full"
             >
               {busy === "injection"
-                ? "Running live on-chain simulation..."
+                ? "Submitting live reverted proof tx..."
                 : sandboxReady
-                  ? "Run Live Prompt-Injection Attack"
+                  ? "Run Live Hijacked-Key Mandate Test"
                   : "Awaiting live deployment"}
             </button>
 
@@ -294,7 +354,7 @@ export default function FactoringDeskPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-mono text-[11px] uppercase text-muted">On-Chain EVM Verdict</span>
                   <span className="archival-stamp border-[#9C2B2E] bg-[#FCE8E8] text-[#9C2B2E]">
-                    {injectionResult.contractBlocked ? "REFUSED · DiscountBelowFloor" : "NOT BLOCKED"}
+                    {injectionResult.contractBlocked ? "REFUSED · DISCOUNT BELOW FLOOR" : "NOT BLOCKED"}
                   </span>
                 </div>
 
@@ -320,13 +380,19 @@ export default function FactoringDeskPage() {
                   </ul>
                 )}
 
-                <div className="flex flex-wrap gap-3 font-mono text-[11px]">
+                <div className="flex flex-wrap gap-2.5 font-mono text-[11px]">
                   <Link href={`/bill/${injectionResult.billId}`} className="text-ink underline">
                     Inspect Bill
                   </Link>
                   {Object.entries(injectionResult.txs).map(([k, v]) => (
-                    <a key={k} href={v.url} target="_blank" rel="noreferrer" className="text-[#45433e] underline">
-                      {k}: {v.hash.slice(0, 10)}...
+                    <a
+                      key={k}
+                      href={v.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className={`underline ${k === "revertedBuy" ? "font-semibold text-pastel-redInk" : "text-[#45433e]"}`}
+                    >
+                      {k === "revertedBuy" ? "reverted buyWithLine" : k}: {v.hash.slice(0, 10)}...
                     </a>
                   ))}
                 </div>
@@ -352,8 +418,8 @@ export default function FactoringDeskPage() {
           </div>
 
           <div className="border-t border-hairline pt-4 text-[11px] text-muted">
-            Note: On Vercel serverless deployments, the Desk Agent executes on-demand via API requests rather than as
-            an always-on daemon.
+            Note: The Desk Agent is deterministic and rule-based (no LLM calls in the signing loop); on Vercel
+            serverless deployments it runs on-demand via API requests rather than as an always-on daemon.
           </div>
         </section>
       </div>

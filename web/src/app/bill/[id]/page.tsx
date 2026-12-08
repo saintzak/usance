@@ -23,12 +23,13 @@ import {
   type Address,
 } from "@usance/sdk";
 import { USANCE_ADDRESS, PRIMARY_LINE_ID } from "@/lib/config";
-import type { BillSnapshot, CreditLineSnapshot, CreditRecordSnapshot } from "@/lib/server/ledger";
+import type { BillSnapshot, BillTxHistory, CreditLineSnapshot, CreditRecordSnapshot } from "@/lib/server/ledger";
 import { StatusBadge } from "@/components/StatusBadge";
 import { connectBrowserWallet, signTypedDataWithWallet } from "@/lib/client/wallet";
 
 interface BillDetailPayload {
   bill: BillSnapshot;
+  txHistory?: BillTxHistory;
   debtorAddressRecord: CreditRecordSnapshot;
   debtorAgentRecord: CreditRecordSnapshot | null;
   debtorUsdBalance: string;
@@ -50,7 +51,8 @@ export default function BillDetailPage() {
   const billId = params.id;
 
   const [detail, setDetail] = useState<BillDetailPayload | null>(null);
-  const [nowSec, setNowSec] = useState<number>(Math.floor(Date.now() / 1000));
+  const [connectedWallet, setConnectedWallet] = useState<Address | null>(null);
+  const [nowSec, setNowSec] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; txUrl?: string } | null>(null);
@@ -77,7 +79,20 @@ export default function BillDetailPage() {
   }, [load]);
 
   useEffect(() => {
-    const id = setInterval(() => setNowSec((t) => t + 1), 1000);
+    if (typeof window === "undefined") return;
+    const eth = (window as unknown as { ethereum?: { request: (a: { method: string }) => Promise<string[]> } })
+      .ethereum;
+    if (!eth) return;
+    eth
+      .request({ method: "eth_accounts" })
+      .then((accs) => {
+        if (accs?.[0]) setConnectedWallet(accs[0] as Address);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const id = setInterval(() => setNowSec((t) => (t > 0 ? t + 1 : t)), 1000);
     return () => clearInterval(id);
   }, []);
 
@@ -143,7 +158,7 @@ export default function BillDetailPage() {
       if (action === "factor" && json.txHash) {
         setMessage({
           kind: "ok",
-          text: "AI Factoring Desk bought this bill into the Treasury.",
+          text: "Factoring Desk bought this bill into the Treasury.",
           txUrl: json.explorerUrl,
         });
         await load();
@@ -161,6 +176,7 @@ export default function BillDetailPage() {
     setMessage(null);
     try {
       const { client, address } = await connectBrowserWallet();
+      setConnectedWallet(address);
       const ask = parseUsd8(askInput);
       const expiry = detail.bill.dueAt - 5;
       const hash = await client.writeContract({
@@ -188,6 +204,7 @@ export default function BillDetailPage() {
     setMessage(null);
     try {
       const { address } = await connectBrowserWallet();
+      setConnectedWallet(address);
       const price = BigInt(detail.bill.listing.price);
       const version = BigInt(detail.bill.listing.version);
       const buyNonce = computeBuyNonce(AEVUM_CHAIN_ID, USANCE_ADDRESS, BigInt(billId), price, version, address);
@@ -238,6 +255,7 @@ export default function BillDetailPage() {
     setMessage(null);
     try {
       const { client, address } = await connectBrowserWallet();
+      setConnectedWallet(address);
       const cancelTyped = buildCancelTypedData(AEVUM_CHAIN_ID, address as Address, detail.bill.nonceHex, TUSD8_ADDRESS);
       const sig = await signTypedDataWithWallet(address, {
         domain: cancelTyped.domain,
@@ -283,13 +301,22 @@ export default function BillDetailPage() {
     );
   }
 
-  const { bill, debtorAddressRecord, debtorAgentRecord, debtorUsdBalance, debtorBlacklisted } = detail;
+  const { bill, txHistory, debtorAddressRecord, debtorAgentRecord, debtorUsdBalance, debtorBlacklisted } = detail;
   const face = BigInt(bill.face);
   const secsToDue = bill.dueAt - nowSec;
   const secsToPayBy = bill.payBy - nowSec;
   const isMatured = bill.status === 1 && nowSec > bill.dueAt && nowSec < bill.payBy;
   const isPastPayBy = bill.status === 1 && nowSec >= bill.payBy;
   const canDishonor = bill.status === 1 && (bill.authConsumed || isPastPayBy);
+  const liveListed = bill.status === 1 && bill.listing.active && nowSec <= bill.listing.expiry && nowSec < bill.dueAt;
+  const isFactoredActive = bill.status === 1 && bill.activeLineId !== "0";
+
+  const isConnectedDebtor = Boolean(
+    connectedWallet && connectedWallet.toLowerCase() === bill.debtor.toLowerCase(),
+  );
+  const isConnectedHolder = Boolean(
+    connectedWallet && connectedWallet.toLowerCase() === bill.holder.toLowerCase(),
+  );
 
   return (
     <div className="space-y-6">
@@ -300,7 +327,7 @@ export default function BillDetailPage() {
         <span className="font-mono">Bill Nonce {bill.nonceHex.slice(0, 18)}...</span>
       </div>
 
-      {/* Protest Alert Banner (per Claude Brain N3) */}
+      {/* Protest Alert Banner */}
       {bill.status === 1 && bill.protestedAt > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#e7c49a] bg-pastel-orangeBg px-5 py-4 text-sm text-pastel-orangeInk">
           <div>
@@ -334,12 +361,21 @@ export default function BillDetailPage() {
             <p className="mt-1 font-mono text-xs text-muted">Invoice Hash: {bill.invoiceHash.slice(0, 22)}...</p>
           </div>
           <div className="flex flex-col items-end gap-2">
-            <StatusBadge
-              status={bill.status}
-              listed={bill.listing.active}
-              protestedAt={bill.protestedAt}
-              activeLineId={bill.activeLineId}
-            />
+            {bill.status === 3 ? (
+              <span className="archival-stamp border-[#9C2B2E] bg-[#FCE8E8] text-[#9C2B2E]">DISHONORED</span>
+            ) : bill.status === 2 ? (
+              <span className="archival-stamp border-[#2B5B30] bg-[#E8F4E8] text-[#2B5B30]">SETTLED · 100%</span>
+            ) : bill.status === 4 ? (
+              <span className="archival-stamp border-[#5E5C56] bg-[#EEEDE9] text-[#5E5C56]">LAPSED</span>
+            ) : (
+              <StatusBadge
+                status={bill.status}
+                listed={liveListed}
+                protestedAt={bill.protestedAt}
+                activeLineId={bill.activeLineId}
+                pastDue={nowSec >= bill.dueAt}
+              />
+            )}
             <span className="font-mono text-xs tabular-nums text-muted">
               {bill.status === 1
                 ? secsToDue > 0
@@ -400,7 +436,7 @@ export default function BillDetailPage() {
             <p className="mt-1 font-mono text-[11px] text-muted">
               {bill.activeLineId !== "0"
                 ? `Held by Treasury via Credit Line #${bill.activeLineId}`
-                : bill.listing.active
+                : liveListed
                   ? `Listed at ${formatUsd8(BigInt(bill.listing.price), 4)} tUSD8 (${(
                       computeDiscountBps(face, BigInt(bill.listing.price)) / 100
                     ).toFixed(2)}% discount)`
@@ -409,7 +445,7 @@ export default function BillDetailPage() {
           </div>
         </div>
 
-        {/* Permissionless Settlement / Protest / Dishonor Action Bar */}
+        {/* Permissionless Settlement / Protest / Dishonor / Role-Gated Action Bar */}
         {bill.status === 1 && (
           <div className="mt-6 flex flex-wrap items-center gap-2.5 border-t border-hairline pt-6">
             {isMatured && !bill.authConsumed && (
@@ -448,7 +484,7 @@ export default function BillDetailPage() {
               </button>
             )}
 
-            {secsToDue > 0 && !bill.authConsumed && (
+            {secsToDue > 0 && !bill.authConsumed && !isFactoredActive && (
               <>
                 <button
                   type="button"
@@ -456,9 +492,9 @@ export default function BillDetailPage() {
                   onClick={() => runDesk("quote")}
                   className="btn-secondary"
                 >
-                  {busy === "desk-quote" ? "Evaluating..." : "Get AI Desk Underwriting Quote"}
+                  {busy === "desk-quote" ? "Evaluating..." : "Get Desk Underwriting Quote"}
                 </button>
-                {bill.listing.active && (
+                {liveListed && (
                   <>
                     <button
                       type="button"
@@ -466,7 +502,7 @@ export default function BillDetailPage() {
                       onClick={() => runDesk("factor")}
                       className="btn-primary"
                     >
-                      {busy === "desk-factor" ? "Factoring..." : "Factor via AI Desk"}
+                      {busy === "desk-factor" ? "Factoring..." : "Factor via Desk"}
                     </button>
                     <button
                       type="button"
@@ -478,16 +514,31 @@ export default function BillDetailPage() {
                     </button>
                   </>
                 )}
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={handleDebtorCancel}
-                  className="btn-danger ml-auto"
-                >
-                  {busy === "cancel" ? "Canceling..." : "Debtor: Void Authorization"}
-                </button>
               </>
             )}
+
+            {secsToDue > 0 && !bill.authConsumed && isFactoredActive && (
+              <p className="text-xs text-[#45433e]">
+                Already factored into Credit Line #{bill.activeLineId}. Permissionless{" "}
+                <code className="font-mono text-ink">settle()</code> unlocks automatically at maturity (
+                {formatCountdown(secsToDue)}).
+              </p>
+            )}
+
+            {secsToDue > 0 && !bill.authConsumed && isConnectedDebtor ? (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={handleDebtorCancel}
+                className="btn-danger ml-auto"
+              >
+                {busy === "cancel" ? "Canceling..." : "Debtor: Void Authorization"}
+              </button>
+            ) : secsToDue > 0 && !bill.authConsumed ? (
+              <span className="ml-auto font-mono text-[11px] text-muted">
+                Only the debtor&apos;s wallet ({shortAddress(bill.debtor)}) can void this authorization.
+              </span>
+            ) : null}
           </div>
         )}
 
@@ -510,7 +561,7 @@ export default function BillDetailPage() {
         )}
       </section>
 
-      {/* Underwriting Quote Results + Credit Record Dossier */}
+      {/* Credit Record + Resolution / Factoring Proof Dossier */}
       <div className="grid gap-6 lg:grid-cols-12">
         <section className="ledger-card min-w-0 space-y-4 p-6 lg:col-span-6">
           <p className="font-mono text-[11px] uppercase tracking-widest text-muted">On-Chain Debtor Credit Record</p>
@@ -546,25 +597,38 @@ export default function BillDetailPage() {
             </p>
           )}
 
-          {/* Owner Listing Box */}
-          {bill.status === 1 && secsToDue > 0 && !bill.authConsumed && (
+          {/* Role-gated Owner Listing Box (shown only when connected wallet is holder & >10s before maturity) */}
+          {bill.status === 1 && !bill.authConsumed && (
             <div className="border-t border-hairline pt-4">
-              <p className="text-xs font-medium text-ink">Bill Holder: List for Factoring</p>
-              <div className="mt-2 flex gap-2">
-                <input
-                  type="text"
-                  value={askInput}
-                  onChange={(e) => setAskInput(e.target.value)}
-                  className="field-input font-mono text-xs"
-                  aria-label="Ask price in tUSD8"
-                />
-                <button type="button" disabled={busy !== null} onClick={handleOwnerList} className="btn-secondary whitespace-nowrap text-xs">
-                  {busy === "list" ? "Listing..." : "List Ask Price"}
-                </button>
-              </div>
-              <p className="mt-1 text-[11px] text-muted">
-                Listing closes 5 seconds before maturity so buys cannot race settlement.
-              </p>
+              {isConnectedHolder && secsToDue > 10 ? (
+                <>
+                  <p className="text-xs font-medium text-ink">Bill Holder: List for Factoring</p>
+                  <div className="mt-2 flex gap-2">
+                    <input
+                      type="text"
+                      value={askInput}
+                      onChange={(e) => setAskInput(e.target.value)}
+                      className="field-input font-mono text-xs"
+                      aria-label="Ask price in tUSD8"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={handleOwnerList}
+                      className="btn-secondary whitespace-nowrap text-xs"
+                    >
+                      {busy === "list" ? "Listing..." : "List Ask Price"}
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-muted">
+                    Listing closes 5 seconds before maturity so buys cannot race settlement.
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs text-muted">
+                  Only the current ERC-721 holder ({shortAddress(bill.holder)}) can list this bill prior to maturity.
+                </p>
+              )}
             </div>
           )}
         </section>
@@ -572,9 +636,13 @@ export default function BillDetailPage() {
         <section className="ledger-card min-w-0 space-y-4 p-6 lg:col-span-6">
           <div className="flex items-center justify-between">
             <p className="font-mono text-[11px] uppercase tracking-widest text-muted">
-              {bill.status === 1 ? "AI Desk Underwriting Checklist" : "On-Chain Resolution Proof"}
+              {bill.status !== 1
+                ? "On-Chain Resolution Proof"
+                : isFactoredActive
+                  ? `Factored by Credit Line #${bill.activeLineId}`
+                  : "Desk Underwriting Checklist"}
             </p>
-            {quote && bill.status === 1 && (
+            {quote && bill.status === 1 && !isFactoredActive && (
               <span
                 className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-medium ${
                   quote.decision === "APPROVE"
@@ -583,6 +651,11 @@ export default function BillDetailPage() {
                 }`}
               >
                 {quote.decision}
+              </span>
+            )}
+            {isFactoredActive && (
+              <span className="rounded-full bg-pastel-greenBg px-2.5 py-0.5 font-mono text-[11px] font-medium text-pastel-greenInk">
+                PURCHASED
               </span>
             )}
           </div>
@@ -614,20 +687,144 @@ export default function BillDetailPage() {
                 </p>
               )}
               <dl className="divide-y divide-hairline border-y border-hairline font-mono text-[11px]">
-                <div className="flex justify-between py-2">
+                <div className="flex justify-between gap-2 py-2">
                   <dt className="text-muted">tUSD8 authorizationState</dt>
                   <dd className="text-ink">{bill.authConsumed ? "true (consumed / voided)" : "false (unconsumed)"}</dd>
                 </div>
-                <div className="flex justify-between py-2">
+                <div className="flex justify-between gap-2 py-2">
                   <dt className="text-muted">ERC-721 resale lock</dt>
                   <dd className="text-ink">Locked (terminal state)</dd>
                 </div>
+                {txHistory?.drawTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Draw Transaction</dt>
+                    <dd>
+                      <a href={txUrl(txHistory.drawTx)} target="_blank" rel="noreferrer" className="text-ink underline">
+                        {txHistory.drawTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
+                {txHistory?.factorTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Factoring Buy Tx</dt>
+                    <dd>
+                      <a
+                        href={txUrl(txHistory.factorTx)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-ink underline"
+                      >
+                        {txHistory.factorTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
+                {txHistory?.cancelAuthTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">tUSD8 cancelAuthorization Tx</dt>
+                    <dd>
+                      <a
+                        href={txUrl(txHistory.cancelAuthTx)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-semibold text-pastel-redInk underline"
+                      >
+                        {txHistory.cancelAuthTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
+                {txHistory?.dishonorTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Dishonor Proof Tx</dt>
+                    <dd>
+                      <a
+                        href={txUrl(txHistory.dishonorTx)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-semibold text-pastel-redInk underline"
+                      >
+                        {txHistory.dishonorTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
+                {txHistory?.settleTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Maturity Settle Tx</dt>
+                    <dd>
+                      <a
+                        href={txUrl(txHistory.settleTx)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-semibold text-pastel-greenInk underline"
+                      >
+                        {txHistory.settleTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
+                {txHistory?.lapseTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Lapse Finalize Tx</dt>
+                    <dd>
+                      <a href={txUrl(txHistory.lapseTx)} target="_blank" rel="noreferrer" className="text-ink underline">
+                        {txHistory.lapseTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+          ) : isFactoredActive ? (
+            <div className="space-y-3 text-xs leading-relaxed text-[#45433e]">
+              <p>
+                This bill passed all 8 mandate checks and was purchased by Credit Line #{bill.activeLineId}. The supplier
+                received immediate liquidity, and the ERC-721 bill sits in the Treasury awaiting maturity settlement.
+              </p>
+              <dl className="divide-y divide-hairline border-y border-hairline font-mono text-[11px]">
+                {txHistory?.factorPrice && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Factored Purchase Price</dt>
+                    <dd className="text-ink">{formatUsd8(BigInt(txHistory.factorPrice), 4)} tUSD8</dd>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2 py-2">
+                  <dt className="text-muted">Maturity Payout to Treasury</dt>
+                  <dd className="text-pastel-greenInk">{formatUsd8(face, 4)} tUSD8</dd>
+                </div>
+                {txHistory?.drawTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Draw Transaction</dt>
+                    <dd>
+                      <a href={txUrl(txHistory.drawTx)} target="_blank" rel="noreferrer" className="text-ink underline">
+                        {txHistory.drawTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
+                {txHistory?.factorTx && (
+                  <div className="flex justify-between gap-2 py-2">
+                    <dt className="text-muted">Desk Factoring Tx</dt>
+                    <dd>
+                      <a
+                        href={txUrl(txHistory.factorTx)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-semibold text-pastel-greenInk underline"
+                      >
+                        {txHistory.factorTx.slice(0, 14)}...
+                      </a>
+                    </dd>
+                  </div>
+                )}
               </dl>
             </div>
           ) : !quote ? (
             <p className="text-xs text-muted">
-              Click &ldquo;Get AI Desk Underwriting Quote&rdquo; to evaluate every on-chain mandate invariant against
-              Credit Line #{PRIMARY_LINE_ID.toString()}.
+              Click &ldquo;Get Desk Underwriting Quote&rdquo; above to evaluate all eight on-chain mandate invariants
+              against Credit Line #{PRIMARY_LINE_ID.toString()}.
             </p>
           ) : (
             <ul className="divide-y divide-hairline text-xs">
