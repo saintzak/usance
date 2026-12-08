@@ -417,7 +417,22 @@ export async function readBillDetail(billId: bigint): Promise<{
   };
 }
 
-export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot> {
+interface CachedLedger {
+  expiresAt: number;
+  maxBills: number;
+  snapshot: LedgerSnapshot;
+}
+
+let cachedLedger: CachedLedger | null = null;
+
+export async function readLedgerSnapshot(
+  maxBills = 40,
+  opts?: { fresh?: boolean },
+): Promise<LedgerSnapshot> {
+  if (!opts?.fresh && cachedLedger && cachedLedger.maxBills === maxBills && cachedLedger.expiresAt > Date.now()) {
+    return cachedLedger.snapshot;
+  }
+
   const sandbox = getSandboxAddresses();
   const capabilities = {
     relayerEnabled: Boolean(sandbox.relayer),
@@ -482,46 +497,85 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
       : [];
 
   const reversed = [...ids].reverse();
-  const rawBills: Omit<BillSnapshot, "vetted" | "isStagedDefaulter">[] = [];
 
-  for (const id of reversed) {
-    const nonceHex = `0x${id.toString(16).padStart(64, "0")}` as Hex;
-    const [rawBill, holder, listing, activeLineId] = await Promise.all([
-      client.readContract({
+  // Stage 1: fetch all bill structs, holders, listings, and active lines in ONE parallel batch (1 RTT instead of N)
+  const coreBills = await Promise.all(
+    reversed.map(async (id) => {
+      const nonceHex = `0x${id.toString(16).padStart(64, "0")}` as Hex;
+      const [rawBill, holder, listing, activeLineId] = await Promise.all([
+        client.readContract({
+          address: USANCE_ADDRESS,
+          abi: usanceBillsAbi,
+          functionName: "getBill",
+          args: [id],
+        }),
+        client.readContract({
+          address: USANCE_ADDRESS,
+          abi: usanceBillsAbi,
+          functionName: "ownerOf",
+          args: [id],
+        }),
+        client.readContract({
+          address: USANCE_ADDRESS,
+          abi: usanceBillsAbi,
+          functionName: "listings",
+          args: [id],
+        }),
+        client.readContract({
+          address: USANCE_ADDRESS,
+          abi: usanceBillsAbi,
+          functionName: "billActiveLine",
+          args: [id],
+        }),
+      ]);
+      return { id, nonceHex, rawBill, holder, listing, activeLineId };
+    }),
+  );
+
+  // Stage 2: fetch all tUSD8 authorizationState flags, allowlist flags, and recent BillSold logs in ONE parallel batch
+  const uniqueDebtors = Array.from(new Set(coreBills.map((c) => c.rawBill.debtor)));
+  const logStart = block.number > 950n ? block.number - 950n : 0n;
+  const fromBlk = DEPLOY_BLOCK > logStart ? DEPLOY_BLOCK : logStart;
+
+  const [authFlags, allowFlags, soldLogs] = await Promise.all([
+    Promise.all(
+      coreBills.map(({ rawBill, nonceHex }) =>
+        client
+          .readContract({
+            address: TUSD8_ADDRESS,
+            abi: fiatTokenAbi,
+            functionName: "authorizationState",
+            args: [rawBill.debtor, nonceHex],
+          })
+          .catch(() => false),
+      ),
+    ),
+    primaryLine?.requireDebtorAllowlist
+      ? Promise.all(
+          uniqueDebtors.map((d) =>
+            client
+              .readContract({
+                address: USANCE_ADDRESS,
+                abi: usanceBillsAbi,
+                functionName: "lineDebtorAllowed",
+                args: [PRIMARY_LINE_ID, d],
+              })
+              .catch(() => false),
+          ),
+        )
+      : Promise.resolve([] as boolean[]),
+    client
+      .getLogs({
         address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "getBill",
-        args: [id],
-      }),
-      client.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "ownerOf",
-        args: [id],
-      }),
-      client.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "listings",
-        args: [id],
-      }),
-      client.readContract({
-        address: USANCE_ADDRESS,
-        abi: usanceBillsAbi,
-        functionName: "billActiveLine",
-        args: [id],
-      }),
-    ]);
-    const authConsumed = await client
-      .readContract({
-        address: TUSD8_ADDRESS,
-        abi: fiatTokenAbi,
-        functionName: "authorizationState",
-        args: [rawBill.debtor, nonceHex],
+        event: EV_BILL_SOLD,
+        fromBlock: fromBlk,
+        toBlock: block.number,
       })
-      .catch(() => false);
+      .catch(() => []),
+  ]);
 
-    rawBills.push({
+  const rawBills: Omit<BillSnapshot, "vetted" | "isStagedDefaulter">[] = coreBills.map(
+    ({ id, nonceHex, rawBill, holder, listing, activeLineId }, idx) => ({
       billId: id.toString(),
       nonceHex,
       debtor: rawBill.debtor,
@@ -538,7 +592,7 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
       creditKey: rawBill.creditKey,
       debtorAgentId: rawBill.debtorAgentId.toString(),
       agentVerified: rawBill.agentVerified,
-      authConsumed,
+      authConsumed: authFlags[idx] ?? false,
       activeLineId: activeLineId.toString(),
       listing: {
         price: listing[0].toString(),
@@ -546,8 +600,8 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
         version: listing[2].toString(),
         active: listing[3],
       },
-    });
-  }
+    }),
+  );
 
   // Filter headline KPIs to vetted debtors (sandbox + primary credit-line allowlist) so external junk bills cannot skew hero metrics.
   const knownDebtors = new Set<string>();
@@ -556,19 +610,6 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
   if (defaulterLower) knownDebtors.add(defaulterLower);
 
   if (primaryLine?.requireDebtorAllowlist) {
-    const uniqueDebtors = Array.from(new Set(rawBills.map((b) => b.debtor)));
-    const allowFlags = await Promise.all(
-      uniqueDebtors.map((d) =>
-        client
-          .readContract({
-            address: USANCE_ADDRESS,
-            abi: usanceBillsAbi,
-            functionName: "lineDebtorAllowed",
-            args: [PRIMARY_LINE_ID, d],
-          })
-          .catch(() => false),
-      ),
-    );
     uniqueDebtors.forEach((d, idx) => {
       if (allowFlags[idx]) knownDebtors.add(d.toLowerCase());
     });
@@ -616,36 +657,26 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
     return { ...b, vetted: isVetted, isStagedDefaulter };
   });
 
-  // Read recent BillSold logs within the latest 950 blocks (1 fast RPC call) to populate Desk recent decisions.
+  // Map recent BillSold logs fetched in Stage 2 into Desk recent decisions.
   const recentDeskDecisions: DeskDecisionRecord[] = [];
-  const logStart = block.number > 950n ? block.number - 950n : 0n;
-  const fromBlk = DEPLOY_BLOCK > logStart ? DEPLOY_BLOCK : logStart;
-  try {
-    const soldLogs = await client.getLogs({
-      address: USANCE_ADDRESS,
-      event: EV_BILL_SOLD,
-      fromBlock: fromBlk,
-      toBlock: block.number,
-    });
-    for (const lg of [...soldLogs].reverse().slice(0, 4)) {
-      if (lg.args.lineId && lg.args.lineId === PRIMARY_LINE_ID && lg.transactionHash && lg.args.billId !== undefined) {
-        const priceNum = Number(lg.args.price ?? 0n) / 1e6;
-        recentDeskDecisions.push({
-          kind: "APPROVED",
-          label: `Bought via Line #${lg.args.lineId.toString()}`,
-          billId: lg.args.billId.toString(),
-          detail: `Paid ${priceNum.toFixed(4)} tUSD8 (ERC-721 routed to Treasury)`,
-          txHash: lg.transactionHash,
-        });
-      }
+  for (const lg of [...soldLogs].reverse().slice(0, 4)) {
+    if (lg.args.lineId && lg.args.lineId === PRIMARY_LINE_ID && lg.transactionHash && lg.args.billId !== undefined) {
+      const priceNum = Number(lg.args.price ?? 0n) / 1e6;
+      recentDeskDecisions.push({
+        kind: "APPROVED",
+        label: `Bought via Line #${lg.args.lineId.toString()}`,
+        billId: lg.args.billId.toString(),
+        detail: `Paid ${priceNum.toFixed(4)} tUSD8 (ERC-721 routed to Treasury)`,
+        txHash: lg.transactionHash,
+      });
     }
-  } catch {}
+  }
 
   if (USANCE_ADDRESS.toLowerCase() === "0xcb207d0de11b0e1c8c3717b141f1c19476ce3465") {
     recentDeskDecisions.push(...VERIFIED_REFUSAL_PROOFS);
   }
 
-  return {
+  const snapshot: LedgerSnapshot = {
     configured: true,
     chainId: CHAIN_CONFIG.chainId,
     usanceAddress: USANCE_ADDRESS,
@@ -672,4 +703,7 @@ export async function readLedgerSnapshot(maxBills = 40): Promise<LedgerSnapshot>
     recentDeskDecisions: recentDeskDecisions.slice(0, 6),
     capabilities,
   };
+
+  cachedLedger = { expiresAt: Date.now() + 8_000, maxBills, snapshot };
+  return snapshot;
 }

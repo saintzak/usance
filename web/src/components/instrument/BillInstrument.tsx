@@ -211,6 +211,7 @@ export function BillInstrument({ bill, nowSec, contractShort, variant = "hero", 
           {bill && variant === "hero" && (
             <Link
               href={`/bill/${bill.billId}`}
+              prefetch={false}
               className="inline-flex shrink-0 items-center gap-1 font-semibold text-brand-cobalt hover:underline"
             >
               Dossier

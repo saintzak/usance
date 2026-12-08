@@ -509,6 +509,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
 
                               <Link
                                 href={`/bill/${bill.billId}`}
+                                prefetch={false}
                                 className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-xs font-semibold text-brand-cobalt hover:underline"
                               >
                                 Inspect
