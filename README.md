@@ -83,9 +83,36 @@ Verified by 15 unit tests (including 100-sample SDK-to-Solidity nonce parity and
 - **Serverless rate limits & keeper:** Vercel API rate limits live in per-isolate memory; hard loss limits are enforced globally on-chain by `UsanceBills`. The Desk agent and keeper run on-demand via API requests rather than as always-on daemons.
 - **Sandbox demo wallets:** One-click sandbox scenarios sign with server-held testnet wallets cycling `0.02 tUSD8` inside a closed house loop (visitor input cannot change buyer, supplier, or amount).
 
-## Live Aevum Testnet deployment
+## Live Aevum Testnet deployment (Chain ID 44005)
 
-> Pending live deployment once throwaway deployer receives Discord `/faucet` testnet tokens. Deployed addresses and verified explorer transaction hashes will be recorded in `contracts/deployments/aevum.json` and mirrored here.
+All contracts, identities, credit lines, settlements, and dishonor proofs below are deployed and verifiable on QDay Aevum Testnet (`contracts/deployments/aevum.json`).
+
+### Contracts & Registered Identities
+
+| Component | Address / ID | Explorer |
+|---|---|---|
+| `UsanceBills` (ERC-721 + Factoring) | `0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465` (Block `5200860`) | [View Contract](https://explorer-test.qday.info/address/0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465) |
+| `tUSD8` (`FiatTokenV2_2`) | `0x456569838f1d43009A91ebA4263147Afd7233483` | [View Token](https://explorer-test.qday.info/address/0x456569838f1d43009A91ebA4263147Afd7233483) |
+| ERC-8004 Identity Registry | `0xF45E7f39Caba1d2055f613970575a7e7069636Be` | [View Registry](https://explorer-test.qday.info/address/0xF45E7f39Caba1d2055f613970575a7e7069636Be) |
+| AI Factoring Desk Agent | ERC-8004 `#1865` (`0x4BbD...9d2c`) | [Register Tx](https://explorer-test.qday.info/tx/0x4c77b0587d5cf02b6aaf5ccdec9ffea1de63f74b05639fd857a69da12aa2f777) |
+| Sandbox Debtor (Meridian Logistics) | ERC-8004 `#1866` (`0x75De...C568`) | [Register Tx](https://explorer-test.qday.info/tx/0x34d600240ed9b9ad64d0b3751ad1027fef7a58a8692c207aa89abe624f6d233c) |
+| Demo Defaulter (Harborline Freight) | ERC-8004 `#1867` (`0x4556...7579`) | [Register Tx](https://explorer-test.qday.info/tx/0x4ba76df989d21a42a40d36acc6b8f8020f85782013f28845169bb593b20ebba5) |
+
+### Verified End-to-End Lifecycle Transactions
+
+| Step | Action | Transaction Hash |
+|---|---|---|
+| Deploy | Deploy `UsanceBills` (`evmVersion: shanghai`, legacy type-0) | [`0x2afc4f8a...09a3a`](https://explorer-test.qday.info/tx/0x2afc4f8a7f095648e43ccb8fdef28604429d55a96a1f08e55bda09a15c809a3a) |
+| Permit Line | `openLineWithPermit()` (Line `#1`: `5.00 tUSD8` cap, `>= 3%` discount floor, zero-dishonor + allowlist) | [`0xaa3e5d0e...97cfc`](https://explorer-test.qday.info/tx/0xaa3e5d0e4b93f9bdd72b18b1fdb34c1f84516324ef71d824279127deb5d97cfc) |
+| Allowlist | `setLineDebtor(1, sandboxBuyer, true)` | [`0x26e802ef...7119c`](https://explorer-test.qday.info/tx/0x26e802ef17787af3df8f552aedf542990be11dc827e330b753ebb5743d57119c) |
+| Bill #1 Draw | Gasless `draw()` (`0.05 tUSD8` face, `validAfter = dueAt`, 0 locked) | [`0xaab8816d...62f68`](https://explorer-test.qday.info/tx/0xaab8816d5c1ba9b18c9ede2833755efe60a477aec14950ec4534d52651a62f68) |
+| Bill #1 List | `list()` at 3% discount (`0.0485 tUSD8`, after 0% prompt-injection attempt reverted) | [`0x623501dd...04a11`](https://explorer-test.qday.info/tx/0x623501ddd1faa4d1f3a8dd5f35b47fb60cf3f65454343f101bea3b532aa04a11) |
+| Bill #1 Factor | AI Desk `buyWithLine()` (Treasury pays `0.0485 tUSD8`, receives ERC-721 NFT) | [`0x3eb3b9d4...77339`](https://explorer-test.qday.info/tx/0x3eb3b9d4bb3e1f9b9091306bb903bf4ebbbcc6b069ae8c33a925ad7007477339) |
+| Bill #1 Settle | Live maturity `settle()` (`0.05 tUSD8` pulled from buyer via EIP-3009 to Treasury) | [`0xcc7ba4c6...7979f`](https://explorer-test.qday.info/tx/0xcc7ba4c60ac97b4afc7a302dd0bafbcad1b863cf6a993429ba247ddfe97f979f) |
+| Bill #2 Draw | Gasless `draw()` (`0.03 tUSD8` by Harborline Freight) | [`0x1f61f12d...00cec`](https://explorer-test.qday.info/tx/0x1f61f12dbd478daead2e7e9e575d62ce88ed8f6eceb114b1d96a352427500cec) |
+| Bill #2 Void | Debtor `cancelAuthorization()` on `tUSD8` | [`0x8ed9a0c7...c21de`](https://explorer-test.qday.info/tx/0x8ed9a0c76326ef4b70c03c9cb0c916cbfc08a9fdeb2bf75921edac10d82c21de) |
+| Bill #2 Dishonor | `dishonor()` permanently records `VoidedByDebtor` (`dishonoredCount = 1`) | [`0xd4cc84d7...bd04e`](https://explorer-test.qday.info/tx/0xd4cc84d7dcc2e4c5792aa5d2615e2deb77779538d5e285c0a9cc20071b0bd04e) |
+| Bill #3 Gate | Post-dishonor `draw()` (`0.02 tUSD8`) refused by Desk (`0x32dea882` = `DebtorHasDishonor`) | [`0x2a30de95...c1f2a`](https://explorer-test.qday.info/tx/0x2a30de955a00fd4dd0180b1da93ef926fdedcfe4b369579845a9e147ef6c1f2a) |
 
 ## Local setup & verification
 

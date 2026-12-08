@@ -1,0 +1,58 @@
+{
+  "network": "QDay Aevum Testnet",
+  "chainId": 44005,
+  "deployedAt": "2026-12-08T13:44:42.432Z",
+  "deployer": "0x9610F0f82b74f4120C81198065c41804E290f1e6",
+  "tUSD8": "0x456569838f1d43009A91ebA4263147Afd7233483",
+  "identityRegistry": "0xF45E7f39Caba1d2055f613970575a7e7069636Be",
+  "usanceBills": "0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465",
+  "deployTxHash": "0x2afc4f8a7f095648e43ccb8fdef28604429d55a96a1f08e55bda09a15c809a3a",
+  "deployBlock": 5200860,
+  "explorerContractUrl": "https://explorer-test.qday.info/address/0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465",
+  "explorerDeployTxUrl": "https://explorer-test.qday.info/tx/0x2afc4f8a7f095648e43ccb8fdef28604429d55a96a1f08e55bda09a15c809a3a",
+  "lifecycleRanAt": "2026-12-08T13:47:08.132Z",
+  "roles": {
+    "relayer": "0x9aBB542E43A3d9a2ed830d44Ce6a4A9320FAA983",
+    "sandboxBuyer": "0x75De5EAab29c8bf770437621bab41836dA05C568",
+    "sandboxSupplier": "0x73530f1b0DC45250e2a05Be3800e988D83980F2E",
+    "sandboxTreasury": "0x6982353368A1ED50c25061ffc789Db12E435B818",
+    "sandboxDeskAgent": "0x4BbD116c264182c4CebfF765bba50E4D9E199d2c",
+    "demoDefaulter": "0x4556104f049b9fE20b0E8faFbF6Aac414D107579"
+  },
+  "erc8004": {
+    "deskAgentId": "1865",
+    "deskRegisterTx": "0x4c77b0587d5cf02b6aaf5ccdec9ffea1de63f74b05639fd857a69da12aa2f777",
+    "debtorAgentId": "1866",
+    "debtorRegisterTx": "0x34d600240ed9b9ad64d0b3751ad1027fef7a58a8692c207aa89abe624f6d233c",
+    "defaulterAgentId": "1867",
+    "defaulterRegisterTx": "0x4ba76df989d21a42a40d36acc6b8f8020f85782013f28845169bb593b20ebba5"
+  },
+  "creditLines": {
+    "primaryLineId": 1,
+    "openWithPermitTx": "0xaa3e5d0e4b93f9bdd72b18b1fdb34c1f84516324ef71d824279127deb5d97cfc",
+    "allowDebtorTx": "0x26e802ef17787af3df8f552aedf542990be11dc827e330b753ebb5743d57119c",
+    "params": {
+      "totalCap": "5000000",
+      "maxBillFace": "100000",
+      "maxDebtorExposure": "200000",
+      "minDiscountBps": 300,
+      "requireZeroDishonor": true,
+      "requireDebtorAllowlist": true
+    }
+  },
+  "evidenceTxs": {
+    "bill1Id": "39039366263173352503846750767019772137442524246140467437164563099205158501810",
+    "bill1DrawTx": "0xaab8816d5c1ba9b18c9ede2833755efe60a477aec14950ec4534d52651a62f68",
+    "bill1ListTx": "0x623501ddd1faa4d1f3a8dd5f35b47fb60cf3f65454343f101bea3b532aa04a11",
+    "bill1PromptInjectionRefusal": "ProviderError: execution reverted",
+    "bill1DeskBuyTx": "0x3eb3b9d4bb3e1f9b9091306bb903bf4ebbbcc6b069ae8c33a925ad7007477339",
+    "bill1SettleTx": "0xcc7ba4c60ac97b4afc7a302dd0bafbcad1b863cf6a993429ba247ddfe97f979f",
+    "bill2Id": "85916268866342766713693467874950234726827503864790883990965577895630092241897",
+    "bill2DrawTx": "0x1f61f12dbd478daead2e7e9e575d62ce88ed8f6eceb114b1d96a352427500cec",
+    "bill2CancelAuthTx": "0x8ed9a0c76326ef4b70c03c9cb0c916cbfc08a9fdeb2bf75921edac10d82c21de",
+    "bill2DishonorTx": "0xd4cc84d7dcc2e4c5792aa5d2615e2deb77779538d5e285c0a9cc20071b0bd04e",
+    "bill3Id": "94315485997872373472571110774503318952494569639210147698061654157585157653233",
+    "bill3DrawTx": "0x2a30de955a00fd4dd0180b1da93ef926fdedcfe4b369579845a9e147ef6c1f2a",
+    "bill3PostDishonorRefusal": "ProviderError: execution reverted"
+  }
+}

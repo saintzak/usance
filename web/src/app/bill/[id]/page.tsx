@@ -571,8 +571,10 @@ export default function BillDetailPage() {
 
         <section className="ledger-card min-w-0 space-y-4 p-6 lg:col-span-6">
           <div className="flex items-center justify-between">
-            <p className="font-mono text-[11px] uppercase tracking-widest text-muted">AI Desk Underwriting Checklist</p>
-            {quote && (
+            <p className="font-mono text-[11px] uppercase tracking-widest text-muted">
+              {bill.status === 1 ? "AI Desk Underwriting Checklist" : "On-Chain Resolution Proof"}
+            </p>
+            {quote && bill.status === 1 && (
               <span
                 className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-medium ${
                   quote.decision === "APPROVE"
@@ -585,7 +587,44 @@ export default function BillDetailPage() {
             )}
           </div>
 
-          {!quote ? (
+          {bill.status !== 1 ? (
+            <div className="space-y-3 text-xs leading-relaxed text-[#45433e]">
+              {bill.status === 2 && (
+                <p>
+                  <strong className="text-pastel-greenInk">Honored at maturity.</strong> Full face value was pulled from
+                  the debtor via EIP-3009 <code className="font-mono text-ink">receiveWithAuthorization</code> and paid
+                  to the ERC-721 holder. This bill token is permanently non-transferable.
+                </p>
+              )}
+              {bill.status === 3 && (
+                <p>
+                  <strong className="text-pastel-redInk">Provably dishonored.</strong>{" "}
+                  {bill.authConsumed
+                    ? "The debtor voided their EIP-3009 authorization on tUSD8 before maturity."
+                    : "A formal view-verified protest went uncured past the pay-by deadline."}{" "}
+                  Zero-dishonor factoring lines now reject this debtor on-chain, and this bill token is permanently
+                  locked.
+                </p>
+              )}
+              {bill.status === 4 && (
+                <p>
+                  <strong className="text-ink">Neutral lapse.</strong> The pay-by window elapsed with no prior protest
+                  and no voided authorization. Credit-line exposure was released without penalizing the debtor&apos;s
+                  dishonor count.
+                </p>
+              )}
+              <dl className="divide-y divide-hairline border-y border-hairline font-mono text-[11px]">
+                <div className="flex justify-between py-2">
+                  <dt className="text-muted">tUSD8 authorizationState</dt>
+                  <dd className="text-ink">{bill.authConsumed ? "true (consumed / voided)" : "false (unconsumed)"}</dd>
+                </div>
+                <div className="flex justify-between py-2">
+                  <dt className="text-muted">ERC-721 resale lock</dt>
+                  <dd className="text-ink">Locked (terminal state)</dd>
+                </div>
+              </dl>
+            </div>
+          ) : !quote ? (
             <p className="text-xs text-muted">
               Click &ldquo;Get AI Desk Underwriting Quote&rdquo; to evaluate every on-chain mandate invariant against
               Credit Line #{PRIMARY_LINE_ID.toString()}.
