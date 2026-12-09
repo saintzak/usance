@@ -3,6 +3,7 @@
 Post-dated EIP-3009 bills of exchange, transferable ERC-721 receivables, permit-bounded autonomous factoring credit lines, and provable on-chain dishonor records on QDay Aevum Testnet (Chain ID 44005).
 
 - **Live App (Production):** https://usance.vercel.app
+- **Demo Video (2:30, 1080p60):** https://youtu.be/J18bp80S31g
 - **Contract (`UsanceBills`):** [`0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465`](https://explorer-test.qday.info/address/0xcb207D0de11B0e1C8C3717b141f1C19476Ce3465) (Block `5200860`, compiled from commit [`c06747c`](https://github.com/saintzak/usance/commit/c06747cabc8c447f14a8fead2813f1aa5f177e23))
 - **Settlement Asset (`tUSD8`):** [`0x456569838f1d43009A91ebA4263147Afd7233483`](https://explorer-test.qday.info/address/0x456569838f1d43009A91ebA4263147Afd7233483)
 - **ERC-8004 Identity Registry:** [`0xF45E7f39Caba1d2055f613970575a7e7069636Be`](https://explorer-test.qday.info/address/0xF45E7f39Caba1d2055f613970575a7e7069636Be)
