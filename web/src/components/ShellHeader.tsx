@@ -2,12 +2,10 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
 import { ArrowUpRight, Wallet } from "@phosphor-icons/react";
-import { createPublicClient, http } from "viem";
-import { aevumTestnet, fiatTokenAbi, formatUsd8, shortAddress, TUSD8_ADDRESS, type Address } from "@usance/sdk";
-import { CHAIN_CONFIG, REPO_URL, RPC_URL } from "@/lib/config";
-import { connectBrowserWallet, hasBrowserWallet } from "@/lib/client/wallet";
+import { shortAddress } from "@usance/sdk";
+import { CHAIN_CONFIG, REPO_URL } from "@/lib/config";
+import { useWallet } from "@/lib/client/WalletProvider";
 import { BytecodeBadge } from "@/components/ui/BytecodeBadge";
 
 const NAV_ITEMS = [
@@ -18,43 +16,11 @@ const NAV_ITEMS = [
 
 export function ShellHeader() {
   const pathname = usePathname();
-  const [account, setAccount] = useState<Address | null>(null);
-  const [usdBalance, setUsdBalance] = useState<string | null>(null);
-  const [walletError, setWalletError] = useState<string | null>(null);
-  const [connecting, setConnecting] = useState(false);
-
-  useEffect(() => {
-    if (!account) {
-      setUsdBalance(null);
-      return;
-    }
-    const client = createPublicClient({ chain: aevumTestnet, transport: http(RPC_URL) });
-    client
-      .readContract({
-        address: TUSD8_ADDRESS,
-        abi: fiatTokenAbi,
-        functionName: "balanceOf",
-        args: [account],
-      })
-      .then((bal) => setUsdBalance(formatUsd8(bal, 2)))
-      .catch(() => setUsdBalance(null));
-  }, [account]);
+  const { account, usdBalance, connecting, walletError, connect, clearError } = useWallet();
 
   async function handleConnect() {
-    setWalletError(null);
-    if (!hasBrowserWallet()) {
-      setWalletError("No browser wallet detected. One-click Live Sandbox works with zero wallet.");
-      return;
-    }
-    setConnecting(true);
-    try {
-      const res = await connectBrowserWallet();
-      setAccount(res.address);
-    } catch (err) {
-      setWalletError(err instanceof Error ? err.message : "Could not connect wallet.");
-    } finally {
-      setConnecting(false);
-    }
+    clearError();
+    await connect();
   }
 
   const isHome = pathname === "/";

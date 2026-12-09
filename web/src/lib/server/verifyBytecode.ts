@@ -1,6 +1,6 @@
 import { keccak256, type Hex } from "viem";
 import { ERC8004_IDENTITY_REGISTRY, TUSD8_ADDRESS } from "@usance/sdk";
-import compiledArtifact from "./compiledUsanceArtifact.json";
+import compiledArtifact from "./compiledUsanceArtifact.json" with { type: "json" };
 
 export interface CompiledBytecodeArtifact {
   commit: string;

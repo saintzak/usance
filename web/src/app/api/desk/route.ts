@@ -8,17 +8,25 @@ import {
   usanceBillsAbi,
 } from "@usance/sdk";
 import { CHAIN_CONFIG, PRIMARY_LINE_ID, USANCE_ADDRESS } from "@/lib/config";
-import { getPublicClient, getServerWalletClient, writeSimulatedLegacy } from "@/lib/server/aevum";
-import { readBillDetail, readCreditLine } from "@/lib/server/ledger";
+import {
+  TxRevertedError,
+  classifyServerErrorStatus,
+  confirmOrThrow,
+  getPublicClient,
+  getServerWalletClient,
+  writeSimulatedLegacy,
+} from "@/lib/server/aevum";
+import { invalidateLedgerCache, readBillDetail, readCreditLine } from "@/lib/server/ledger";
 import { checkRateLimit, extractClientIp } from "@/lib/server/rateLimit";
+import { uint256StrSchema } from "@/lib/server/validation";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 const deskSchema = z.object({
   action: z.enum(["quote", "factor"]),
-  billId: z.string().regex(/^\d+$/),
-  lineId: z.string().regex(/^\d+$/).optional(),
+  billId: uint256StrSchema,
+  lineId: uint256StrSchema.optional(),
 });
 
 export async function POST(request: Request) {
@@ -42,7 +50,10 @@ export async function POST(request: Request) {
     globalDailyLimit: parsed.action === "factor" ? 60 : 600,
   });
   if (!limit.ok) {
-    return NextResponse.json({ error: limit.reason }, { status: 429 });
+    return NextResponse.json(
+      { error: limit.reason },
+      { status: 429, headers: { "retry-after": String(limit.retryAfterSec) } },
+    );
   }
 
   const lineId = parsed.lineId ? BigInt(parsed.lineId) : PRIMARY_LINE_ID;
@@ -50,7 +61,11 @@ export async function POST(request: Request) {
   const publicClient = getPublicClient();
 
   try {
-    const [detail, line] = await Promise.all([readBillDetail(billId), readCreditLine(lineId)]);
+    // Skip expensive getLogs history when evaluating underwriting quote
+    const [detail, line] = await Promise.all([
+      readBillDetail(billId, { withHistory: false }),
+      readCreditLine(lineId),
+    ]);
     if (!detail) return NextResponse.json({ error: "Bill not found." }, { status: 404 });
     if (!line) return NextResponse.json({ error: `Credit line #${lineId} not found.` }, { status: 404 });
 
@@ -58,6 +73,7 @@ export async function POST(request: Request) {
     const face = BigInt(bill.face);
     const askPrice = BigInt(bill.listing.price);
     const maxAllowedPrice = (face * BigInt(10_000 - line.minDiscountBps)) / 10_000n;
+    const remainingTermSec = Math.max(0, bill.dueAt - blockTimestamp);
 
     const [debtorAllowed, currentExposure] = await Promise.all([
       publicClient.readContract({
@@ -74,15 +90,29 @@ export async function POST(request: Request) {
       }),
     ]);
 
+    const suppliersSettled = Math.max(
+      debtorAddressRecord.uniqueSuppliersSettled,
+      debtorAgentRecord?.uniqueSuppliersSettled ?? 0,
+    );
+
+    // Mirrors UsanceBills.sol:469-501 invariants 1:1
     const checks = [
       {
         rule: "Line active & not revoked",
         pass: !line.revoked && blockTimestamp <= line.expiry,
-        detail: line.revoked ? "Line revoked by treasury" : "Line active",
+        detail: line.revoked
+          ? "Line revoked by treasury"
+          : blockTimestamp > line.expiry
+            ? "Line expired"
+            : "Line active",
       },
       {
         rule: "Bill active & listed before maturity",
-        pass: bill.status === 1 && bill.listing.active && blockTimestamp <= bill.listing.expiry && blockTimestamp < bill.dueAt,
+        pass:
+          bill.status === 1 &&
+          bill.listing.active &&
+          blockTimestamp <= bill.listing.expiry &&
+          blockTimestamp < bill.dueAt,
         detail: bill.listing.active
           ? `Listed at ${formatUsd8(askPrice, 4)} tUSD8`
           : "Not currently listed for sale",
@@ -100,6 +130,11 @@ export async function POST(request: Request) {
           : `Max allowed price ${formatUsd8(maxAllowedPrice, 4)} tUSD8`,
       },
       {
+        rule: "Maximum term bound",
+        pass: line.maxTerm === 0 || remainingTermSec <= line.maxTerm,
+        detail: `Remaining ${Math.round(remainingTermSec / 60)}m vs max ${Math.round(line.maxTerm / 3600)}h`,
+      },
+      {
         rule: "Debtor allowlist gate",
         pass: !line.requireDebtorAllowlist || debtorAllowed,
         detail: !line.requireDebtorAllowlist
@@ -107,6 +142,13 @@ export async function POST(request: Request) {
           : debtorAllowed
             ? "Debtor approved by treasury"
             : "Debtor not on treasury allowlist",
+      },
+      {
+        rule: "ERC-8004 identity & supplier history",
+        pass:
+          (!line.requireVerifiedAgent || bill.agentVerified) &&
+          suppliersSettled >= line.minDistinctSuppliers,
+        detail: `Agent verified: ${bill.agentVerified ? `#${bill.debtorAgentId}` : "no"} · Settled suppliers: ${suppliersSettled}/${line.minDistinctSuppliers}`,
       },
       {
         rule: "Zero-dishonor credit check",
@@ -159,7 +201,8 @@ export async function POST(request: Request) {
       args: [lineId, billId, askPrice],
     });
     const hash = await writeSimulatedLegacy(desk, sim.request);
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    const receipt = await confirmOrThrow(hash, "buyWithLine()");
+    invalidateLedgerCache();
 
     return NextResponse.json({
       action: "factor",
@@ -173,6 +216,12 @@ export async function POST(request: Request) {
       checks,
     });
   } catch (err) {
-    return NextResponse.json({ error: toPlainError(err) }, { status: 400 });
+    if (err instanceof TxRevertedError) {
+      return NextResponse.json(
+        { error: err.message, txHash: err.txHash, explorerUrl: txUrl(err.txHash) },
+        { status: 422 },
+      );
+    }
+    return NextResponse.json({ error: toPlainError(err) }, { status: classifyServerErrorStatus(err) });
   }
 }

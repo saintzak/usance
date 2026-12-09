@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -41,6 +41,7 @@ import { MaturityRing } from "@/components/instrument/MaturityRing";
 import { Button, LinkButton } from "@/components/ui/Button";
 import { CopyHashButton } from "@/components/ui/CopyHashButton";
 import { connectBrowserWallet, signTypedDataWithWallet } from "@/lib/client/wallet";
+import { useWallet, waitForClientReceipt } from "@/lib/client/WalletProvider";
 
 interface BillDetailPayload {
   bill: BillSnapshot;
@@ -64,52 +65,71 @@ interface DeskQuote {
 export default function BillDetailPage() {
   const params = useParams<{ id: string }>();
   const billId = params.id;
+  const { account: connectedWallet } = useWallet();
 
   const [detail, setDetail] = useState<BillDetailPayload | null>(null);
-  const [connectedWallet, setConnectedWallet] = useState<Address | null>(null);
   const [nowSec, setNowSec] = useState<number>(0);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<"not_found" | string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "err"; text: string; txUrl?: string } | null>(null);
   const [quote, setQuote] = useState<DeskQuote | null>(null);
   const [askInput, setAskInput] = useState("0.0194");
 
+  const clockAnchorRef = useRef({ baseTs: 0, fetchedAtMs: Date.now() });
+  const askInitializedForRef = useRef<string | null>(null);
+
+  const syncAnchoredClock = useCallback(() => {
+    if (clockAnchorRef.current.baseTs <= 0) return;
+    const elapsed = Math.max(0, Math.floor((Date.now() - clockAnchorRef.current.fetchedAtMs) / 1000));
+    setNowSec(clockAnchorRef.current.baseTs + elapsed);
+  }, []);
+
   const load = useCallback(async () => {
+    setLoadError(null);
     try {
       const res = await fetch(`/api/bill/${billId}`, { cache: "no-store" });
-      if (res.ok) {
-        const json: BillDetailPayload = await res.json();
-        setDetail(json);
-        setNowSec(json.blockTimestamp);
+      if (res.status === 404 || res.status === 400) {
+        setDetail(null);
+        setLoadError("not_found");
+        return;
+      }
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        throw new Error(errJson.error || `Failed to load bill (HTTP ${res.status}).`);
+      }
+      const json: BillDetailPayload = await res.json();
+      setDetail(json);
+      clockAnchorRef.current = { baseTs: json.blockTimestamp, fetchedAtMs: Date.now() };
+      setNowSec(json.blockTimestamp);
+      if (askInitializedForRef.current !== billId) {
+        askInitializedForRef.current = billId;
         const defaultAsk = (BigInt(json.bill.face) * 97n) / 100n;
         setAskInput(formatUsd8(defaultAsk, 4).replace(/,/g, ""));
       }
+    } catch (err) {
+      setLoadError(toPlainError(err));
     } finally {
       setLoading(false);
     }
   }, [billId]);
 
   useEffect(() => {
+    setLoading(true);
     load();
   }, [load]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const eth = (window as unknown as { ethereum?: { request: (a: { method: string }) => Promise<string[]> } })
-      .ethereum;
-    if (!eth) return;
-    eth
-      .request({ method: "eth_accounts" })
-      .then((accs) => {
-        if (accs?.[0]) setConnectedWallet(accs[0] as Address);
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    const id = setInterval(() => setNowSec((t) => (t > 0 ? t + 1 : t)), 1000);
-    return () => clearInterval(id);
-  }, []);
+    const id = setInterval(syncAnchoredClock, 1000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") syncAnchoredClock();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [syncAnchoredClock]);
 
   async function runRelay(action: "settle" | "protest" | "dishonor") {
     setBusy(action);
@@ -191,9 +211,20 @@ export default function BillDetailPage() {
     setMessage(null);
     try {
       const { client, address } = await connectBrowserWallet();
-      setConnectedWallet(address);
+      if (address.toLowerCase() !== detail.bill.holder.toLowerCase()) {
+        throw new Error(
+          `Connected wallet (${shortAddress(address)}) is not the current bill holder (${shortAddress(detail.bill.holder)}).`,
+        );
+      }
       const ask = parseUsd8(askInput);
+      const faceBig = BigInt(detail.bill.face);
+      if (ask <= 0n || ask > faceBig) {
+        throw new Error(`Ask price must be greater than 0 and at most ${formatUsd8(faceBig, 4)} tUSD8.`);
+      }
       const expiry = detail.bill.dueAt - 5;
+      if (expiry <= nowSec) {
+        throw new Error("Listing window has closed (within 5 seconds of maturity).");
+      }
       const hash = await client.writeContract({
         account: address,
         chain: client.chain,
@@ -204,8 +235,9 @@ export default function BillDetailPage() {
         type: "legacy",
         gasPrice: 1_000_000_000n,
       });
-      setMessage({ kind: "ok", text: "Bill listed for factoring.", txUrl: txUrl(hash) });
-      setTimeout(load, 2500);
+      await waitForClientReceipt(hash, "list()");
+      setMessage({ kind: "ok", text: "Bill listed for factoring on-chain.", txUrl: txUrl(hash) });
+      await load();
     } catch (err) {
       setMessage({ kind: "err", text: toPlainError(err) });
     } finally {
@@ -219,7 +251,6 @@ export default function BillDetailPage() {
     setMessage(null);
     try {
       const { address } = await connectBrowserWallet();
-      setConnectedWallet(address);
       const price = BigInt(detail.bill.listing.price);
       const version = BigInt(detail.bill.listing.version);
       const buyNonce = computeBuyNonce(AEVUM_CHAIN_ID, USANCE_ADDRESS, BigInt(billId), price, version, address);
@@ -270,7 +301,11 @@ export default function BillDetailPage() {
     setMessage(null);
     try {
       const { client, address } = await connectBrowserWallet();
-      setConnectedWallet(address);
+      if (address.toLowerCase() !== detail.bill.debtor.toLowerCase()) {
+        throw new Error(
+          `Connected wallet (${shortAddress(address)}) is not the debtor (${shortAddress(detail.bill.debtor)}) for this bill.`,
+        );
+      }
       const cancelTyped = buildCancelTypedData(AEVUM_CHAIN_ID, address as Address, detail.bill.nonceHex, TUSD8_ADDRESS);
       const sig = await signTypedDataWithWallet(address, {
         domain: cancelTyped.domain,
@@ -288,12 +323,13 @@ export default function BillDetailPage() {
         type: "legacy",
         gasPrice: 1_000_000_000n,
       });
+      await waitForClientReceipt(hash, "cancelAuthorization()");
       setMessage({
         kind: "ok",
         text: "Authorization canceled on tUSD8. Anyone may now call Dishonor to stamp the bill permanently.",
         txUrl: txUrl(hash),
       });
-      setTimeout(load, 2500);
+      await load();
     } catch (err) {
       setMessage({ kind: "err", text: toPlainError(err) });
     } finally {
@@ -312,15 +348,37 @@ export default function BillDetailPage() {
   }
 
   if (!detail) {
+    const isNotFound = loadError === "not_found" || !loadError;
     return (
       <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
         <div className="bezel-shell">
           <div className="bezel-core space-y-4 p-8 text-center">
-            <h1 className="font-display text-2xl font-bold text-ink">Bill not found</h1>
-            <p className="text-sm text-muted">This bill ID does not exist on the current Aevum 44005 contract.</p>
-            <LinkButton href="/" variant="primary-workspace" size="md" leadingIcon={<ArrowLeft size={14} weight="bold" />}>
-              Back to Ledger
-            </LinkButton>
+            <h1 className="font-display text-2xl font-bold text-ink">
+              {isNotFound ? "Bill not found" : "Unable to reach Aevum RPC"}
+            </h1>
+            <p className="text-sm text-muted">
+              {isNotFound
+                ? "This bill ID does not exist on the current Aevum 44005 contract."
+                : loadError}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              {!isNotFound && (
+                <Button
+                  type="button"
+                  variant="secondary-workspace"
+                  size="md"
+                  onClick={() => {
+                    setLoading(true);
+                    load();
+                  }}
+                >
+                  Retry
+                </Button>
+              )}
+              <LinkButton href="/" variant="primary-workspace" size="md" leadingIcon={<ArrowLeft size={14} weight="bold" />}>
+                Back to Ledger
+              </LinkButton>
+            </div>
           </div>
         </div>
       </div>

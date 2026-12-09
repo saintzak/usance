@@ -113,7 +113,7 @@ export function DiscountCliffSlider({ sampleFace = 20_000n, minDiscountBps }: Di
 
       {/* Exact Solidity check caption + preview label */}
       <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-        <span className="text-muted">Client preview matching UsanceBills.sol:467</span>
+        <span className="text-muted">Client preview matching UsanceBills.sol:469-470</span>
         {reverts ? (
           <span className="rounded-lg border border-[#ecc0ba] bg-[#fceae8] px-2.5 py-1 font-semibold text-[#b42716]">
             DiscountBelowFloor({askPriceUnits.toString()}, {maxAllowedUnits.toString()})

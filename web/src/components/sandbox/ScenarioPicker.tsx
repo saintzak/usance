@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Check, PaperPlaneTilt, Play, ShieldCheck, Stamp } from "@phosphor-icons/react";
 import { Button } from "@/components/ui/Button";
 import type { SandboxScenarioKey } from "./TxStepperDrawer";
@@ -61,20 +61,25 @@ export function ScenarioPicker({
   onRun,
 }: ScenarioPickerProps) {
   const [selected, setSelected] = useState<SandboxScenarioKey>("draw_and_factor");
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const activeScenario = SCENARIOS.find((s) => s.key === selected) ?? SCENARIOS[0];
   const isAvailable = selected === "void_and_dishonor" ? defaulterEnabled : sandboxEnabled;
+
+  function moveSelection(nextIdx: number) {
+    const next = SCENARIOS[nextIdx];
+    setSelected(next.key);
+    radioRefs.current[nextIdx]?.focus();
+  }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
     const idx = SCENARIOS.findIndex((s) => s.key === selected);
     if (e.key === "ArrowRight" || e.key === "ArrowDown") {
       e.preventDefault();
-      const next = SCENARIOS[(idx + 1) % SCENARIOS.length];
-      setSelected(next.key);
+      moveSelection((idx + 1) % SCENARIOS.length);
     } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
       e.preventDefault();
-      const prev = SCENARIOS[(idx - 1 + SCENARIOS.length) % SCENARIOS.length];
-      setSelected(prev.key);
+      moveSelection((idx - 1 + SCENARIOS.length) % SCENARIOS.length);
     } else if (e.key === "Enter" && !running && isAvailable) {
       e.preventDefault();
       onRun(selected);
@@ -109,7 +114,7 @@ export function ScenarioPicker({
             onKeyDown={handleKeyDown}
             className="mt-4 grid gap-3 sm:grid-cols-3"
           >
-            {SCENARIOS.map((item) => {
+            {SCENARIOS.map((item, idx) => {
               const isSelected = item.key === selected;
               const disabled = item.key === "void_and_dishonor" ? !defaulterEnabled : !sandboxEnabled;
               const Icon = item.Icon;
@@ -147,9 +152,13 @@ export function ScenarioPicker({
               return (
                 <button
                   key={item.key}
+                  ref={(el) => {
+                    radioRefs.current[idx] = el;
+                  }}
                   type="button"
                   role="radio"
                   aria-checked={isSelected}
+                  tabIndex={isSelected ? 0 : -1}
                   disabled={disabled}
                   onClick={() => setSelected(item.key)}
                   className={`flex min-w-0 flex-col justify-between rounded-2xl border-[1.5px] p-3.5 text-left transition-all duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-cobalt disabled:cursor-not-allowed disabled:opacity-50 ${borderClass}`}

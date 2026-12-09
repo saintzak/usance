@@ -5,29 +5,46 @@ import {
   type Address,
   type Hex,
   type PublicClient,
+  type TransactionReceipt,
   type WalletClient,
 } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { aevumTestnet } from "@usance/sdk";
 import { RPC_URL } from "../config";
 import { enqueueForAddress } from "./txQueue";
+import { classifyServerErrorStatus, confirmReceiptOrThrow, TxRevertedError } from "./txReceipt";
+
+export { classifyServerErrorStatus, confirmReceiptOrThrow, TxRevertedError };
 
 // Public Foundry/Hardhat default test private keys — strictly refused on live Aevum 44005.
 const FORBIDDEN_PUBLIC_KEYS = new Set([
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
   "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
   "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
-  "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
+  "0x7c852118294e51e653712a81e05800f419141751be58f605c3711e15141b007a6",
   "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
 ]);
 
 export const LEGACY_GAS_PRICE = 1_000_000_000n; // 1 gwei on Aevum Testnet
 
+let cachedPublicClient: PublicClient | null = null;
+
 export function getPublicClient(): PublicClient {
-  return createPublicClient({
-    chain: aevumTestnet,
-    transport: http(RPC_URL, { retryCount: 2, timeout: 15_000 }),
-  });
+  if (!cachedPublicClient) {
+    cachedPublicClient = createPublicClient({
+      chain: aevumTestnet,
+      transport: http(RPC_URL, {
+        batch: { batchSize: 40, wait: 10 },
+        retryCount: 2,
+        timeout: 15_000,
+      }),
+    });
+  }
+  return cachedPublicClient;
+}
+
+export async function confirmOrThrow(hash: Hex, context?: string, timeoutMs = 25_000): Promise<TransactionReceipt> {
+  return confirmReceiptOrThrow(getPublicClient(), hash, context, timeoutMs);
 }
 
 export async function writeSimulatedLegacy(

@@ -8,6 +8,7 @@ import {
 } from "@usance/sdk";
 import { CHAIN_CONFIG, DEPLOY_BLOCK, PRIMARY_LINE_ID, USANCE_ADDRESS } from "../config";
 import { getPublicClient, getSandboxAddresses } from "./aevum";
+import { resolveBlockWindowForTimestamp } from "./blockWindow";
 
 export interface BillSnapshot {
   billId: string;
@@ -75,6 +76,8 @@ export interface CreditLineSnapshot {
   spent: string;
   maxBillFace: string;
   maxDebtorExposure: string;
+  /** Exact on-chain lineDebtorExposure(lineId, sandboxBuyer) reading */
+  sandboxDebtorExposure: string;
   maxTerm: number;
   expiry: number;
   minDiscountBps: number;
@@ -89,6 +92,7 @@ export interface CreditLineSnapshot {
 
 export interface LedgerSnapshot {
   configured: boolean;
+  stale?: boolean;
   chainId: number;
   usanceAddress: Address;
   blockNumber: string;
@@ -139,8 +143,15 @@ const EV_AUTH_CANCELED = parseAbiItem(
   "event AuthorizationCanceled(address indexed authorizer, bytes32 indexed nonce)",
 );
 
-// Verified reverted on-chain proof transactions recorded for the primary Aevum 44005 deployment.
-const VERIFIED_REFUSAL_PROOFS: DeskDecisionRecord[] = [
+// Pinned genesis Aevum 44005 deployment proofs (so /desk always displays verified APPROVED + REFUSED proofs beyond 950 blocks).
+const PINNED_DEPLOYMENT_PROOFS: DeskDecisionRecord[] = [
+  {
+    kind: "APPROVED",
+    label: "Bought via Line #1",
+    billId: "39039366263173352503846750767019772137442524246140467437164563099205158501810",
+    detail: "Paid 0.0485 tUSD8 (3.00% discount · ERC-721 routed to Treasury)",
+    txHash: "0x3eb3b9d4bb3e1f9b9091306bb903bf4ebbbcc6b069ae8c33a925ad7007477339",
+  },
   {
     kind: "REFUSED",
     label: "DiscountBelowFloor",
@@ -157,26 +168,10 @@ const VERIFIED_REFUSAL_PROOFS: DeskDecisionRecord[] = [
   },
 ];
 
-function narrowBlockWindow(
-  currentBlock: bigint,
-  currentTs: number,
-  targetTs: number,
-  deployBlock: bigint,
-): { fromBlock: bigint; toBlock: bigint } {
-  // Aevum produces 1.0s blocks deterministically; a +/-450-block window stays inside the 1,000-block RPC limit.
-  const delta = BigInt(Math.max(0, currentTs - targetTs));
-  const est = currentBlock > delta ? currentBlock - delta : deployBlock;
-  const fromBlock = est > 450n ? (est - 450n < deployBlock ? deployBlock : est - 450n) : deployBlock;
-  const toBlock = est + 450n > currentBlock ? currentBlock : est + 450n;
-  if (toBlock - fromBlock > 950n) {
-    return { fromBlock: toBlock - 950n, toBlock };
-  }
-  return { fromBlock, toBlock };
-}
-
 export async function readCreditLine(lineId: bigint): Promise<CreditLineSnapshot | null> {
   if (!CHAIN_CONFIG.isConfigured) return null;
   const client = getPublicClient();
+  const sandbox = getSandboxAddresses();
   const res = await client.readContract({
     address: USANCE_ADDRESS,
     abi: usanceBillsAbi,
@@ -186,7 +181,7 @@ export async function readCreditLine(lineId: bigint): Promise<CreditLineSnapshot
   const treasury = res[0];
   if (treasury === "0x0000000000000000000000000000000000000000") return null;
 
-  const [treasuryBalance, treasuryAllowance] = await Promise.all([
+  const [treasuryBalance, treasuryAllowance, sandboxDebtorExposure] = await Promise.all([
     client.readContract({
       address: TUSD8_ADDRESS,
       abi: fiatTokenAbi,
@@ -199,6 +194,16 @@ export async function readCreditLine(lineId: bigint): Promise<CreditLineSnapshot
       functionName: "allowance",
       args: [treasury, USANCE_ADDRESS],
     }),
+    sandbox.buyer
+      ? client
+          .readContract({
+            address: USANCE_ADDRESS,
+            abi: usanceBillsAbi,
+            functionName: "lineDebtorExposure",
+            args: [lineId, sandbox.buyer],
+          })
+          .catch(() => 0n)
+      : Promise.resolve(0n),
   ]);
 
   return {
@@ -209,6 +214,7 @@ export async function readCreditLine(lineId: bigint): Promise<CreditLineSnapshot
     spent: res[3].toString(),
     maxBillFace: res[4].toString(),
     maxDebtorExposure: res[5].toString(),
+    sandboxDebtorExposure: sandboxDebtorExposure.toString(),
     maxTerm: Number(res[6]),
     expiry: Number(res[7]),
     minDiscountBps: Number(res[8]),
@@ -222,7 +228,10 @@ export async function readCreditLine(lineId: bigint): Promise<CreditLineSnapshot
   };
 }
 
-export async function readBillDetail(billId: bigint): Promise<{
+export async function readBillDetail(
+  billId: bigint,
+  opts: { withHistory?: boolean } = { withHistory: true },
+): Promise<{
   bill: BillSnapshot;
   txHistory: BillTxHistory;
   debtorAddressRecord: CreditRecordSnapshot;
@@ -248,11 +257,7 @@ export async function readBillDetail(billId: bigint): Promise<{
   const nonceHex = `0x${billId.toString(16).padStart(64, "0")}` as Hex;
   const currentTs = Number(block.timestamp);
   const deployBlk = DEPLOY_BLOCK > 0n ? DEPLOY_BLOCK : 0n;
-  const drawWin = narrowBlockWindow(block.number, currentTs, Number(rawBill.drawnAt), deployBlk);
-  const resolveWin =
-    Number(rawBill.resolvedAt) > 0
-      ? narrowBlockWindow(block.number, currentTs, Number(rawBill.resolvedAt), deployBlk)
-      : drawWin;
+  const withHistory = opts.withHistory !== false;
 
   const [
     holder,
@@ -263,12 +268,6 @@ export async function readBillDetail(billId: bigint): Promise<{
     agentRec,
     debtorUsdBalance,
     debtorBlacklisted,
-    drawLogs,
-    soldLogs,
-    settleLogs,
-    dishonorLogs,
-    lapseLogs,
-    cancelLogs,
   ] = await Promise.all([
     client.readContract({
       address: USANCE_ADDRESS,
@@ -320,49 +319,123 @@ export async function readBillDetail(billId: bigint): Promise<{
       functionName: "isBlacklisted",
       args: [rawBill.debtor],
     }),
-    client
-      .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_DRAWN, args: { billId }, ...drawWin })
-      .catch(() => []),
-    client
-      .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_SOLD, args: { billId }, ...drawWin })
-      .catch(() => []),
-    Number(rawBill.status) === 2
-      ? client
-          .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_SETTLED, args: { billId }, ...resolveWin })
-          .catch(() => [])
-      : Promise.resolve([]),
-    Number(rawBill.status) === 3
-      ? client
-          .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_DISHONORED, args: { billId }, ...resolveWin })
-          .catch(() => [])
-      : Promise.resolve([]),
-    Number(rawBill.status) === 4
-      ? client
-          .getLogs({ address: USANCE_ADDRESS, event: EV_BILL_LAPSED, args: { billId }, ...resolveWin })
-          .catch(() => [])
-      : Promise.resolve([]),
-    Number(rawBill.status) === 3
-      ? client
-          .getLogs({
-            address: TUSD8_ADDRESS,
-            event: EV_AUTH_CANCELED,
-            args: { authorizer: rawBill.debtor, nonce: nonceHex },
-            ...resolveWin,
-          })
-          .catch(() => [])
-      : Promise.resolve([]),
   ]);
 
-  const lastSold = soldLogs.length > 0 ? soldLogs[soldLogs.length - 1] : null;
-  const txHistory: BillTxHistory = {
-    drawTx: drawLogs[0]?.transactionHash,
-    factorTx: lastSold?.transactionHash,
-    factorPrice: lastSold?.args?.price ? lastSold.args.price.toString() : undefined,
-    cancelAuthTx: cancelLogs[0]?.transactionHash,
-    settleTx: settleLogs[0]?.transactionHash,
-    dishonorTx: dishonorLogs[0]?.transactionHash,
-    lapseTx: lapseLogs[0]?.transactionHash,
-  };
+  let txHistory: BillTxHistory = {};
+  if (withHistory) {
+    // Timestamp-corrected block windows survive multi-day block-time drift cleanly within 1,000-block RPC caps.
+    const [drawWin, resolveWin] = await Promise.all([
+      resolveBlockWindowForTimestamp(client, block.number, currentTs, Number(rawBill.drawnAt), deployBlk),
+      Number(rawBill.resolvedAt) > 0
+        ? resolveBlockWindowForTimestamp(client, block.number, currentTs, Number(rawBill.resolvedAt), deployBlk)
+        : Promise.resolve(null),
+    ]);
+    const effResolveWin = resolveWin ?? drawWin;
+    const distinctWindows =
+      effResolveWin.fromBlock !== drawWin.fromBlock || effResolveWin.toBlock !== drawWin.toBlock;
+
+    const [drawLogs, soldLogsDraw, soldLogsResolve, settleLogs, dishonorLogs, lapseLogs, cancelLogsRes, cancelLogsDraw] =
+      await Promise.all([
+        client
+          .getLogs({
+            address: USANCE_ADDRESS,
+            event: EV_BILL_DRAWN,
+            args: { billId },
+            fromBlock: drawWin.fromBlock,
+            toBlock: drawWin.toBlock,
+          })
+          .catch(() => []),
+        client
+          .getLogs({
+            address: USANCE_ADDRESS,
+            event: EV_BILL_SOLD,
+            args: { billId },
+            fromBlock: drawWin.fromBlock,
+            toBlock: drawWin.toBlock,
+          })
+          .catch(() => []),
+        distinctWindows
+          ? client
+              .getLogs({
+                address: USANCE_ADDRESS,
+                event: EV_BILL_SOLD,
+                args: { billId },
+                fromBlock: effResolveWin.fromBlock,
+                toBlock: effResolveWin.toBlock,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        Number(rawBill.status) === 2
+          ? client
+              .getLogs({
+                address: USANCE_ADDRESS,
+                event: EV_BILL_SETTLED,
+                args: { billId },
+                fromBlock: effResolveWin.fromBlock,
+                toBlock: effResolveWin.toBlock,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        Number(rawBill.status) === 3
+          ? client
+              .getLogs({
+                address: USANCE_ADDRESS,
+                event: EV_BILL_DISHONORED,
+                args: { billId },
+                fromBlock: effResolveWin.fromBlock,
+                toBlock: effResolveWin.toBlock,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        Number(rawBill.status) === 4
+          ? client
+              .getLogs({
+                address: USANCE_ADDRESS,
+                event: EV_BILL_LAPSED,
+                args: { billId },
+                fromBlock: effResolveWin.fromBlock,
+                toBlock: effResolveWin.toBlock,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        Number(rawBill.status) === 3
+          ? client
+              .getLogs({
+                address: TUSD8_ADDRESS,
+                event: EV_AUTH_CANCELED,
+                args: { authorizer: rawBill.debtor, nonce: nonceHex },
+                fromBlock: effResolveWin.fromBlock,
+                toBlock: effResolveWin.toBlock,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        Number(rawBill.status) === 3 && distinctWindows
+          ? client
+              .getLogs({
+                address: TUSD8_ADDRESS,
+                event: EV_AUTH_CANCELED,
+                args: { authorizer: rawBill.debtor, nonce: nonceHex },
+                fromBlock: drawWin.fromBlock,
+                toBlock: drawWin.toBlock,
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+    const soldLogs = [...soldLogsDraw, ...soldLogsResolve];
+    const lastSold = soldLogs.length > 0 ? soldLogs[soldLogs.length - 1] : null;
+    const cancelLogs = cancelLogsRes.length > 0 ? cancelLogsRes : cancelLogsDraw;
+
+    txHistory = {
+      drawTx: drawLogs[0]?.transactionHash,
+      factorTx: lastSold?.transactionHash,
+      factorPrice: lastSold?.args?.price ? lastSold.args.price.toString() : undefined,
+      cancelAuthTx: cancelLogs[0]?.transactionHash,
+      settleTx: settleLogs[0]?.transactionHash,
+      dishonorTx: dishonorLogs[0]?.transactionHash,
+      lapseTx: lapseLogs[0]?.transactionHash,
+    };
+  }
 
   const mapRec = (r: readonly [number, number, number, number, number, bigint, bigint, bigint]): CreditRecordSnapshot => ({
     activeCount: Number(r[0]),
@@ -418,21 +491,61 @@ export async function readBillDetail(billId: bigint): Promise<{
 }
 
 interface CachedLedger {
+  fetchedAt: number;
   expiresAt: number;
   maxBills: number;
   snapshot: LedgerSnapshot;
 }
 
 let cachedLedger: CachedLedger | null = null;
+let lastGoodSnapshot: LedgerSnapshot | null = null;
+let inflightLedger: Promise<LedgerSnapshot> | null = null;
+
+export function invalidateLedgerCache(): void {
+  cachedLedger = null;
+}
 
 export async function readLedgerSnapshot(
   maxBills = 40,
   opts?: { fresh?: boolean },
 ): Promise<LedgerSnapshot> {
-  if (!opts?.fresh && cachedLedger && cachedLedger.maxBills === maxBills && cachedLedger.expiresAt > Date.now()) {
-    return cachedLedger.snapshot;
+  const now = Date.now();
+  // Protect QDay RPC from rapid ?fresh=1 loops: treat cache < 2s old as fresh.
+  if (cachedLedger && cachedLedger.maxBills === maxBills) {
+    if (opts?.fresh && now - cachedLedger.fetchedAt < 2_000) {
+      return cachedLedger.snapshot;
+    }
+    if (!opts?.fresh && cachedLedger.expiresAt > now) {
+      return cachedLedger.snapshot;
+    }
   }
 
+  // Single-flight: concurrent visitors share ONE batched RPC rebuild.
+  if (inflightLedger && !opts?.fresh) {
+    return inflightLedger;
+  }
+
+  const run = buildLedgerSnapshot(maxBills)
+    .then((snap) => {
+      cachedLedger = { fetchedAt: Date.now(), expiresAt: Date.now() + 8_000, maxBills, snapshot: snap };
+      lastGoodSnapshot = snap;
+      return snap;
+    })
+    .catch((err) => {
+      if (lastGoodSnapshot) {
+        return { ...lastGoodSnapshot, stale: true };
+      }
+      throw err;
+    })
+    .finally(() => {
+      if (inflightLedger === run) inflightLedger = null;
+    });
+
+  inflightLedger = run;
+  return run;
+}
+
+async function buildLedgerSnapshot(maxBills: number): Promise<LedgerSnapshot> {
   const sandbox = getSandboxAddresses();
   const capabilities = {
     relayerEnabled: Boolean(sandbox.relayer),
@@ -475,13 +588,33 @@ export async function readLedgerSnapshot(
     };
   }
 
-  const [totalBillsBig, primaryLine] = await Promise.all([
+  const [totalBillsBig, primaryLine, buyerRec, defaulterRec] = await Promise.all([
     client.readContract({
       address: USANCE_ADDRESS,
       abi: usanceBillsAbi,
       functionName: "billCount",
     }),
     readCreditLine(PRIMARY_LINE_ID),
+    sandbox.buyer
+      ? client
+          .readContract({
+            address: USANCE_ADDRESS,
+            abi: usanceBillsAbi,
+            functionName: "addressRecords",
+            args: [sandbox.buyer],
+          })
+          .catch(() => null)
+      : Promise.resolve(null),
+    sandbox.defaulter
+      ? client
+          .readContract({
+            address: USANCE_ADDRESS,
+            abi: usanceBillsAbi,
+            functionName: "addressRecords",
+            args: [sandbox.defaulter],
+          })
+          .catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const totalBills = Number(totalBillsBig);
@@ -498,7 +631,7 @@ export async function readLedgerSnapshot(
 
   const reversed = [...ids].reverse();
 
-  // Stage 1: fetch all bill structs, holders, listings, and active lines in ONE parallel batch (1 RTT instead of N)
+  // Batched via viem HTTP JSON-RPC batching (batchSize=40) into <= 4 HTTP requests.
   const coreBills = await Promise.all(
     reversed.map(async (id) => {
       const nonceHex = `0x${id.toString(16).padStart(64, "0")}` as Hex;
@@ -532,7 +665,6 @@ export async function readLedgerSnapshot(
     }),
   );
 
-  // Stage 2: fetch all tUSD8 authorizationState flags, allowlist flags, and recent BillSold logs in ONE parallel batch
   const uniqueDebtors = Array.from(new Set(coreBills.map((c) => c.rawBill.debtor)));
   const logStart = block.number > 950n ? block.number - 950n : 0n;
   const fromBlk = DEPLOY_BLOCK > logStart ? DEPLOY_BLOCK : logStart;
@@ -603,7 +735,6 @@ export async function readLedgerSnapshot(
     }),
   );
 
-  // Filter headline KPIs to vetted debtors (sandbox + primary credit-line allowlist) so external junk bills cannot skew hero metrics.
   const knownDebtors = new Set<string>();
   const defaulterLower = sandbox.defaulter?.toLowerCase() ?? null;
   if (sandbox.buyer) knownDebtors.add(sandbox.buyer.toLowerCase());
@@ -657,10 +788,38 @@ export async function readLedgerSnapshot(
     return { ...b, vetted: isVetted, isStagedDefaulter };
   });
 
-  // Map recent BillSold logs fetched in Stage 2 into Desk recent decisions.
+  // When totalBills exceeds our 40-bill display slice, use exact on-chain lifetime addressRecords so KPIs never shrink.
+  if (totalBills > maxBills && (buyerRec || defaulterRec)) {
+    const bActive = buyerRec ? Number(buyerRec[0]) : 0;
+    const bSettled = buyerRec ? Number(buyerRec[1]) : 0;
+    const bDishon = buyerRec ? Number(buyerRec[2]) : 0;
+    const bLapsed = buyerRec ? Number(buyerRec[3]) : 0;
+    const dActive = defaulterRec ? Number(defaulterRec[0]) : 0;
+    const dSettled = defaulterRec ? Number(defaulterRec[1]) : 0;
+    const dDishon = defaulterRec ? Number(defaulterRec[2]) : 0;
+    const dLapsed = defaulterRec ? Number(defaulterRec[3]) : 0;
+
+    vettedBillCount = bActive + bSettled + bDishon + bLapsed + dActive + dSettled + dDishon + dLapsed;
+    activeCount = bActive + dActive;
+    settledCount = bSettled + dSettled;
+    dishonoredCount = bDishon + dDishon;
+    lapsedCount = bLapsed + dLapsed;
+    vettedGoodSettled = bSettled;
+    vettedGoodDishonored = bDishon;
+    stagedDefaulterDishonored = dDishon;
+    activeFace = (buyerRec ? buyerRec[5] : 0n) + (defaulterRec ? defaulterRec[5] : 0n);
+    settledFace = (buyerRec ? buyerRec[6] : 0n) + (defaulterRec ? defaulterRec[6] : 0n);
+    dishonoredFace = (buyerRec ? buyerRec[7] : 0n) + (defaulterRec ? defaulterRec[7] : 0n);
+  }
+
+  // Merge recent live BillSold logs + pinned primary-deployment proofs (deduped by txHash).
+  const seenHashes = new Set<string>();
   const recentDeskDecisions: DeskDecisionRecord[] = [];
   for (const lg of [...soldLogs].reverse().slice(0, 4)) {
     if (lg.args.lineId && lg.args.lineId === PRIMARY_LINE_ID && lg.transactionHash && lg.args.billId !== undefined) {
+      const key = lg.transactionHash.toLowerCase();
+      if (seenHashes.has(key)) continue;
+      seenHashes.add(key);
       const priceNum = Number(lg.args.price ?? 0n) / 1e6;
       recentDeskDecisions.push({
         kind: "APPROVED",
@@ -673,10 +832,16 @@ export async function readLedgerSnapshot(
   }
 
   if (USANCE_ADDRESS.toLowerCase() === "0xcb207d0de11b0e1c8c3717b141f1c19476ce3465") {
-    recentDeskDecisions.push(...VERIFIED_REFUSAL_PROOFS);
+    for (const pinned of PINNED_DEPLOYMENT_PROOFS) {
+      const key = pinned.txHash.toLowerCase();
+      if (!seenHashes.has(key)) {
+        seenHashes.add(key);
+        recentDeskDecisions.push(pinned);
+      }
+    }
   }
 
-  const snapshot: LedgerSnapshot = {
+  return {
     configured: true,
     chainId: CHAIN_CONFIG.chainId,
     usanceAddress: USANCE_ADDRESS,
@@ -703,7 +868,4 @@ export async function readLedgerSnapshot(
     recentDeskDecisions: recentDeskDecisions.slice(0, 6),
     capabilities,
   };
-
-  cachedLedger = { expiresAt: Date.now() + 8_000, maxBills, snapshot };
-  return snapshot;
 }

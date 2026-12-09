@@ -1,29 +1,29 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
+  CircleNotch,
   IdentificationBadge,
   Play,
   SealCheck,
   ShieldWarning,
   WarningOctagon,
 } from "@phosphor-icons/react";
-import { addressUrl, formatUsd8, shortAddress, toPlainError, txUrl, usanceBillsAbi, type Address } from "@usance/sdk";
-import type { BillSnapshot, CreditLineSnapshot, DeskDecisionRecord, LedgerSnapshot } from "@/lib/server/ledger";
+import { addressUrl, formatUsd8, shortAddress, toPlainError, txUrl, usanceBillsAbi } from "@usance/sdk";
+import type { CreditLineSnapshot, DeskDecisionRecord, LedgerSnapshot } from "@/lib/server/ledger";
 import { DESK_AGENT_ID, PRIMARY_LINE_ID, USANCE_ADDRESS } from "@/lib/config";
 import { connectBrowserWallet } from "@/lib/client/wallet";
+import { useWallet, waitForClientReceipt } from "@/lib/client/WalletProvider";
+import { useSandboxStream, type StreamDoneMeta } from "@/lib/client/useSandboxStream";
+import type { SandboxStreamEvent } from "@/lib/client/streamParser";
 import { ArcGauge } from "@/components/desk/ArcGauge";
 import { DiscountCliffSlider } from "@/components/desk/DiscountCliffSlider";
 import { Button } from "@/components/ui/Button";
 import { CopyHashButton } from "@/components/ui/CopyHashButton";
 import { BytecodeBadge } from "@/components/ui/BytecodeBadge";
-import {
-  TxStepperDrawer,
-  type SandboxScenarioKey,
-  type StepperRunState,
-} from "@/components/sandbox/TxStepperDrawer";
+import { TxStepperDrawer } from "@/components/sandbox/TxStepperDrawer";
 import { useToast } from "@/components/ui/ToastProvider";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -46,21 +46,15 @@ const STATIC_MANDATE_RULES = [
 
 export default function FactoringDeskPage() {
   const { pushToast } = useToast();
+  const { account: connectedWallet } = useWallet();
   const [line, setLine] = useState<CreditLineSnapshot | null>(null);
-  const [bills, setBills] = useState<BillSnapshot[]>([]);
   const [decisions, setDecisions] = useState<DeskDecisionRecord[]>([]);
-  const [connectedWallet, setConnectedWallet] = useState<Address | null>(null);
   const [sandboxReady, setSandboxReady] = useState(false);
   const [nowSec, setNowSec] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyRevoke, setBusyRevoke] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string; url?: string } | null>(null);
-  const [drawer, setDrawer] = useState<StepperRunState>({
-    open: false,
-    scenario: null,
-    running: false,
-    steps: [],
-  });
   const [lastProof, setLastProof] = useState<{
     billId?: string;
     refusalReason?: string;
@@ -68,17 +62,24 @@ export default function FactoringDeskPage() {
     revertedUrl?: string;
   } | null>(null);
 
+  const clockAnchorRef = useRef({ baseTs: 0, fetchedAtMs: Date.now() });
+
   const load = useCallback(async (fresh = false) => {
+    setLoadError(null);
     try {
       const res = await fetch(fresh ? "/api/ledger?fresh=1" : "/api/ledger", { cache: "no-store" });
-      if (res.ok) {
-        const json: LedgerSnapshot = await res.json();
-        setLine(json.primaryLine);
-        setBills(json.bills ?? []);
-        setDecisions(json.recentDeskDecisions ?? []);
-        setSandboxReady(json.capabilities.sandboxEnabled);
-        setNowSec(json.blockTimestamp);
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({ error: "Unable to read Factoring Desk state." }));
+        throw new Error(errJson.error || `Ledger API returned HTTP ${res.status}.`);
       }
+      const json: LedgerSnapshot = await res.json();
+      setLine(json.primaryLine);
+      setDecisions(json.recentDeskDecisions ?? []);
+      setSandboxReady(json.capabilities.sandboxEnabled);
+      clockAnchorRef.current = { baseTs: json.blockTimestamp, fetchedAtMs: Date.now() };
+      setNowSec(json.blockTimestamp);
+    } catch (err) {
+      setLoadError(toPlainError(err));
     } finally {
       setLoading(false);
     }
@@ -86,136 +87,39 @@ export default function FactoringDeskPage() {
 
   useEffect(() => {
     load();
-    if (typeof window === "undefined") return;
-    const eth = (window as unknown as { ethereum?: { request: (a: { method: string }) => Promise<string[]> } })
-      .ethereum;
-    if (!eth) return;
-    eth
-      .request({ method: "eth_accounts" })
-      .then((accs) => {
-        if (accs?.[0]) setConnectedWallet(accs[0] as Address);
-      })
-      .catch(() => {});
   }, [load]);
 
-  const runInjectionStream = useCallback(
-    async (scenario: SandboxScenarioKey = "prompt_injection") => {
-      setStatusMsg(null);
-      setDrawer({
-        open: true,
-        scenario,
-        running: true,
-        steps: [
-          { key: "draw", label: "Draw bill with injected memo", status: "pending" },
-          { key: "list", label: "List at 100% face (0% discount)", status: "pending" },
-          { key: "revertedBuy", label: "Hijacked Desk calls buyWithLine", status: "pending" },
-          { key: "delist", label: "Delist test bill cleanly", status: "pending" },
-        ],
+  useEffect(() => {
+    const sync = () => {
+      if (clockAnchorRef.current.baseTs <= 0) return;
+      const elapsed = Math.max(0, Math.floor((Date.now() - clockAnchorRef.current.fetchedAtMs) / 1000));
+      setNowSec(clockAnchorRef.current.baseTs + elapsed);
+    };
+    const id = setInterval(sync, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const handleStreamDone = useCallback(
+    (ev: SandboxStreamEvent, meta: StreamDoneMeta) => {
+      setLastProof({
+        billId: ev.billId,
+        refusalReason: ev.refusalReason,
+        revertedHash: meta.revertedHash,
+        revertedUrl: meta.revertedUrl,
       });
-
-      try {
-        const res = await fetch("/api/sandbox/stream", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ scenario }),
-        });
-        if (!res.ok || !res.body) {
-          const errJson = await res.json().catch(() => ({ error: "Mandate test stream failed." }));
-          throw new Error(errJson.error || "Mandate test failed.");
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let revertedHash: string | undefined;
-        let revertedUrl: string | undefined;
-
-        const processLine = (raw: string) => {
-          const ln = raw.trim();
-          if (!ln) return;
-          const ev = JSON.parse(ln);
-          if (ev.type === "step:start") {
-            setDrawer((prev) => ({
-              ...prev,
-              steps: prev.steps.map((s) =>
-                s.key === ev.key ? { ...s, status: "sending", note: ev.note ?? s.note } : s,
-              ),
-            }));
-          } else if (ev.type === "tx:sent") {
-            setDrawer((prev) => ({
-              ...prev,
-              steps: prev.steps.map((s) =>
-                s.key === ev.key ? { ...s, status: "sending", hash: ev.hash, url: ev.url } : s,
-              ),
-            }));
-          } else if (ev.type === "tx:confirmed") {
-            if (ev.key === "revertedBuy") {
-              revertedHash = ev.hash;
-              revertedUrl = ev.url;
-            }
-            setDrawer((prev) => ({
-              ...prev,
-              steps: prev.steps.map((s) =>
-                s.key === ev.key
-                  ? {
-                      ...s,
-                      status: ev.expectedRevert ? "reverted_expected" : "confirmed",
-                      hash: ev.hash ?? s.hash,
-                      url: ev.url ?? s.url,
-                      blockNumber: ev.blockNumber,
-                      gasUsed: ev.gasUsed,
-                      elapsedMs: ev.elapsedMs,
-                      note: ev.note ?? s.note,
-                    }
-                  : s,
-              ),
-            }));
-          } else if (ev.type === "done") {
-            setDrawer((prev) => ({
-              ...prev,
-              running: false,
-              billId: ev.billId,
-              refusalReason: ev.refusalReason,
-              summary: ev.summary,
-            }));
-            setLastProof({
-              billId: ev.billId,
-              refusalReason: ev.refusalReason,
-              revertedHash,
-              revertedUrl,
-            });
-            pushToast("Reverted DiscountBelowFloor proof confirmed", "success");
-          } else if (ev.type === "error") {
-            setDrawer((prev) => ({
-              ...prev,
-              running: false,
-              error: ev.message || "Mandate test failed.",
-              steps: prev.steps.map((s) => (s.status === "sending" ? { ...s, status: "error" } : s)),
-            }));
-          }
-        };
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const ln of lines) processLine(ln);
-        }
-        if (buffer.trim()) processLine(buffer);
-        await load(true);
-      } catch (err) {
-        setDrawer((prev) => ({
-          ...prev,
-          running: false,
-          error: toPlainError(err),
-          steps: prev.steps.map((s) => (s.status === "sending" ? { ...s, status: "error" } : s)),
-        }));
-      }
+      pushToast("Reverted DiscountBelowFloor proof confirmed", "success");
     },
-    [load, pushToast],
+    [pushToast],
   );
+
+  const handleStreamComplete = useCallback(async () => {
+    await load(true);
+  }, [load]);
+
+  const { drawer, runningLabel, runScenario, closeDrawer, reopenDrawer } = useSandboxStream({
+    onDone: handleStreamDone,
+    onComplete: handleStreamComplete,
+  });
 
   async function handleRevokeLine() {
     if (!line) return;
@@ -223,6 +127,11 @@ export default function FactoringDeskPage() {
     setStatusMsg(null);
     try {
       const { client, address } = await connectBrowserWallet();
+      if (address.toLowerCase() !== line.treasury.toLowerCase()) {
+        throw new Error(
+          `Connected wallet (${shortAddress(address)}) is not the Treasury (${shortAddress(line.treasury)}) for Credit Line #${line.lineId}.`,
+        );
+      }
       const hash = await client.writeContract({
         account: address,
         chain: client.chain,
@@ -233,8 +142,9 @@ export default function FactoringDeskPage() {
         type: "legacy",
         gasPrice: 1_000_000_000n,
       });
-      setStatusMsg({ kind: "ok", text: "Credit line revoked in 1 transaction.", url: txUrl(hash) });
-      setTimeout(() => load(true), 2500);
+      await waitForClientReceipt(hash, "revokeLine()");
+      setStatusMsg({ kind: "ok", text: "Credit line revoked on-chain in 1 transaction.", url: txUrl(hash) });
+      await load(true);
     } catch (err) {
       setStatusMsg({ kind: "err", text: toPlainError(err) });
     } finally {
@@ -247,11 +157,9 @@ export default function FactoringDeskPage() {
   const spentPct = capBig > 0n ? Math.min(100, Number((spentBig * 1000n) / capBig) / 10) : 0;
 
   const maxExposureBig = line ? BigInt(line.maxDebtorExposure) : 200_000n;
-  const activeLineExposure = bills
-    .filter((b) => b.status === 1 && b.activeLineId === (line?.lineId ?? PRIMARY_LINE_ID.toString()))
-    .reduce((acc, b) => acc + BigInt(b.face), 0n);
+  const activeDebtorExposure = line?.sandboxDebtorExposure ? BigInt(line.sandboxDebtorExposure) : 0n;
   const exposurePct =
-    maxExposureBig > 0n ? Math.min(100, Number((activeLineExposure * 1000n) / maxExposureBig) / 10) : 0;
+    maxExposureBig > 0n ? Math.min(100, Number((activeDebtorExposure * 1000n) / maxExposureBig) / 10) : 0;
 
   const isTreasuryConnected = Boolean(
     line && connectedWallet && connectedWallet.toLowerCase() === line.treasury.toLowerCase(),
@@ -287,6 +195,14 @@ export default function FactoringDeskPage() {
           <div className="bezel-core space-y-6 p-5 sm:p-6">
             {loading ? (
               <p className="text-sm text-muted">Reading live Credit Line #{PRIMARY_LINE_ID.toString()} from Aevum 44005...</p>
+            ) : loadError && !line ? (
+              <div className="space-y-3 rounded-xl border border-[#ecc0ba] bg-pastel-redBg p-4 text-xs text-pastel-redInk">
+                <p className="font-semibold">Unable to load live Credit Line #{PRIMARY_LINE_ID.toString()} from Aevum RPC.</p>
+                <p>{loadError}</p>
+                <Button type="button" variant="secondary-workspace" size="sm" onClick={() => load(true)}>
+                  Retry RPC Sync
+                </Button>
+              </div>
             ) : line ? (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-4">
@@ -322,7 +238,7 @@ export default function FactoringDeskPage() {
                   <ArcGauge
                     label="Live Debtor Exposure"
                     pct={exposurePct}
-                    detail={`${formatUsd8(activeLineExposure, 4)} / ${formatUsd8(maxExposureBig, 2)} tUSD8`}
+                    detail={`${formatUsd8(activeDebtorExposure, 4)} / ${formatUsd8(maxExposureBig, 2)} tUSD8`}
                     accent="cobalt"
                   />
                 </div>
@@ -497,20 +413,37 @@ export default function FactoringDeskPage() {
                   live Aevum contract, broadcasting a real reverted transaction you can verify on Explorer.
                 </p>
 
-                <Button
-                  type="button"
-                  variant="primary-workspace"
-                  size="lg"
-                  disabled={!sandboxReady}
-                  loading={drawer.running}
-                  loadingLabel="Streaming live proof..."
-                  trailingIcon={<Play size={13} weight="fill" />}
-                  trailingCircle
-                  onClick={() => runInjectionStream("prompt_injection")}
-                  className="w-full"
-                >
-                  {sandboxReady ? "Run Live Hijacked-Key Mandate Test" : "Awaiting Live Deployment"}
-                </Button>
+                <div className="space-y-2">
+                  <Button
+                    type="button"
+                    variant="primary-workspace"
+                    size="lg"
+                    disabled={!sandboxReady}
+                    loading={drawer.running}
+                    loadingLabel={runningLabel || "Streaming live proof..."}
+                    trailingIcon={<Play size={13} weight="fill" />}
+                    trailingCircle
+                    onClick={() => {
+                      setStatusMsg(null);
+                      runScenario("prompt_injection");
+                    }}
+                    className="w-full"
+                  >
+                    {sandboxReady ? "Run Live Hijacked-Key Mandate Test" : "Awaiting Live Deployment"}
+                  </Button>
+                  {drawer.running && !drawer.open && (
+                    <Button
+                      type="button"
+                      variant="secondary-workspace"
+                      size="sm"
+                      onClick={reopenDrawer}
+                      leadingIcon={<CircleNotch size={13} weight="bold" className="animate-spin text-[#0f8a5f]" />}
+                      className="w-full"
+                    >
+                      Reopen Live Stream Drawer
+                    </Button>
+                  )}
+                </div>
 
                 {lastProof && (
                   <div className="space-y-3 rounded-xl border border-[#ecc0ba] bg-[#fff8f7] p-4 text-xs">
@@ -608,8 +541,8 @@ export default function FactoringDeskPage() {
       <TxStepperDrawer
         state={drawer}
         nowSec={nowSec}
-        onClose={() => setDrawer((prev) => ({ ...prev, open: false }))}
-        onRunAgain={(sc) => runInjectionStream(sc)}
+        onClose={closeDrawer}
+        onRunAgain={(sc) => runScenario(sc)}
       />
     </div>
   );

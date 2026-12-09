@@ -6,14 +6,31 @@ interface Bucket {
 const ipBuckets = new Map<string, Bucket>();
 const globalBuckets = new Map<string, Bucket>();
 
-export function extractClientIp(request: Request): string {
-  const trustedHeader = process.env.TRUSTED_IP_HEADER?.trim();
-  if (trustedHeader) {
-    const val = request.headers.get(trustedHeader);
-    if (val) return val.split(",")[0].trim();
+export function extractClientIp(
+  request: Request,
+  envHeaderOverride?: string,
+  nodeEnvOverride?: string,
+): string {
+  const configured = (envHeaderOverride ?? process.env.TRUSTED_IP_HEADER ?? "").trim();
+  const candidates = configured
+    ? configured
+        .split(",")
+        .map((h) => h.trim())
+        .filter(Boolean)
+    : [];
+
+  // On Vercel production, accept x-vercel-forwarded-for or x-real-ip when configured (comma-separated list).
+  for (const headerName of candidates) {
+    const val = request.headers.get(headerName);
+    if (val) {
+      const first = val.split(",")[0]?.trim();
+      if (first) return first;
+    }
   }
+
+  const nodeEnv = nodeEnvOverride ?? process.env.NODE_ENV;
   // Never trust client-spoofable x-forwarded-for in production without an explicit trusted proxy header.
-  if (process.env.NODE_ENV === "production") {
+  if (nodeEnv === "production") {
     return "shared-untrusted";
   }
   const forwarded = request.headers.get("x-forwarded-for");

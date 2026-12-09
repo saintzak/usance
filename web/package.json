@@ -8,6 +8,7 @@
     "prebuild": "npm --prefix .. run sdk:build",
     "build": "next build",
     "start": "next start",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

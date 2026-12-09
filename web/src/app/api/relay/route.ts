@@ -2,8 +2,17 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { toPlainError, txUrl, usanceBillsAbi, type Address, type Hex } from "@usance/sdk";
 import { CHAIN_CONFIG, USANCE_ADDRESS } from "@/lib/config";
-import { getPublicClient, getServerWalletClient, writeSimulatedLegacy } from "@/lib/server/aevum";
+import {
+  TxRevertedError,
+  classifyServerErrorStatus,
+  confirmOrThrow,
+  getPublicClient,
+  getServerWalletClient,
+  writeSimulatedLegacy,
+} from "@/lib/server/aevum";
+import { invalidateLedgerCache } from "@/lib/server/ledger";
 import { checkRateLimit, extractClientIp } from "@/lib/server/rateLimit";
+import { uint256StrSchema } from "@/lib/server/validation";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -11,7 +20,6 @@ export const maxDuration = 60;
 const addressSchema = z.string().regex(/^0x[0-9a-fA-F]{40}$/) as z.ZodType<Address>;
 const bytes32Schema = z.string().regex(/^0x[0-9a-fA-F]{64}$/) as z.ZodType<Hex>;
 const hexSchema = z.string().regex(/^0x[0-9a-fA-F]+$/) as z.ZodType<Hex>;
-const uintStrSchema = z.string().regex(/^\d+$/);
 
 const relaySchema = z.discriminatedUnion("action", [
   z.object({
@@ -19,19 +27,19 @@ const relaySchema = z.discriminatedUnion("action", [
     terms: z.object({
       debtor: addressSchema,
       supplier: addressSchema,
-      face: uintStrSchema,
+      face: uint256StrSchema,
       dueAt: z.number().int().positive(),
       payBy: z.number().int().positive(),
       invoiceHash: bytes32Schema,
-      debtorAgentId: uintStrSchema,
+      debtorAgentId: uint256StrSchema,
       useAgentId: z.boolean(),
     }),
     debtorSig: hexSchema,
   }),
   z.object({
     action: z.literal("buy"),
-    billId: uintStrSchema,
-    expectedPrice: uintStrSchema,
+    billId: uint256StrSchema,
+    expectedPrice: uint256StrSchema,
     buyer: addressSchema,
     validAfter: z.number().int().nonnegative(),
     validBefore: z.number().int().positive(),
@@ -39,20 +47,20 @@ const relaySchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("settle"),
-    billId: uintStrSchema,
+    billId: uint256StrSchema,
   }),
   z.object({
     action: z.literal("protest"),
-    billId: uintStrSchema,
+    billId: uint256StrSchema,
   }),
   z.object({
     action: z.literal("dishonor"),
-    billId: uintStrSchema,
+    billId: uint256StrSchema,
   }),
 ]);
 
 const MIN_RELAY_USD = 1_000n; // 0.001 tUSD8 floor prevents dust gas griefing.
-const MAX_RELAY_USD = 5_000_000n; // 5.00 tUSD8 cap prevents junk 2^127 bills from skewing demo KPIs.
+const MAX_RELAY_USD = 5_000_000n; // 5.00 tUSD8 cap prevents junk bills from skewing demo KPIs.
 const MAX_BUY_WINDOW_SEC = 7_200; // 2 hours max buyer auth window.
 
 export async function POST(request: Request) {
@@ -69,7 +77,10 @@ export async function POST(request: Request) {
     globalDailyLimit: 200,
   });
   if (!limit.ok) {
-    return NextResponse.json({ error: limit.reason }, { status: 429, headers: { "retry-after": String(limit.retryAfterSec) } });
+    return NextResponse.json(
+      { error: limit.reason },
+      { status: 429, headers: { "retry-after": String(limit.retryAfterSec) } },
+    );
   }
 
   const relayer = getServerWalletClient("RELAYER_PRIVATE_KEY");
@@ -117,7 +128,8 @@ export async function POST(request: Request) {
         args,
       });
       const hash = await writeSimulatedLegacy(relayer, sim.request);
-      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      const receipt = await confirmOrThrow(hash, "draw()");
+      invalidateLedgerCache();
       return NextResponse.json({
         action: "draw",
         billId: sim.result.toString(),
@@ -153,7 +165,8 @@ export async function POST(request: Request) {
         ],
       });
       const hash = await writeSimulatedLegacy(relayer, sim.request);
-      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      const receipt = await confirmOrThrow(hash, "buy()");
+      invalidateLedgerCache();
       return NextResponse.json({
         action: "buy",
         billId: parsed.billId,
@@ -171,8 +184,9 @@ export async function POST(request: Request) {
       functionName: fnName,
       args: [BigInt(parsed.billId)],
     });
-      const hash = await writeSimulatedLegacy(relayer, sim.request);
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    const hash = await writeSimulatedLegacy(relayer, sim.request);
+    const receipt = await confirmOrThrow(hash, `${fnName}()`);
+    invalidateLedgerCache();
     return NextResponse.json({
       action: fnName,
       billId: parsed.billId,
@@ -181,6 +195,12 @@ export async function POST(request: Request) {
       status: receipt.status,
     });
   } catch (err) {
-    return NextResponse.json({ error: toPlainError(err) }, { status: 400 });
+    if (err instanceof TxRevertedError) {
+      return NextResponse.json(
+        { error: err.message, txHash: err.txHash, explorerUrl: txUrl(err.txHash) },
+        { status: 422 },
+      );
+    }
+    return NextResponse.json({ error: toPlainError(err) }, { status: classifyServerErrorStatus(err) });
   }
 }

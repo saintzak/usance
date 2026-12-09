@@ -18,6 +18,7 @@
     "sdk:test": "npm --workspace packages/usance-sdk run test",
     "web:dev": "npm --workspace web run dev",
     "web:build": "npm --workspace web run build",
+    "web:test": "npm --workspace web run test",
     "web:lint": "npm --workspace web run typecheck"
   }
 }

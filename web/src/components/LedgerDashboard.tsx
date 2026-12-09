@@ -1,27 +1,24 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowClockwise,
   ArrowRight,
   ArrowUpRight,
+  CircleNotch,
   IdentificationBadge,
 } from "@phosphor-icons/react";
 import { addressUrl, formatCountdown, formatUsd8, shortAddress } from "@usance/sdk";
 import type { BillSnapshot, LedgerSnapshot } from "@/lib/server/ledger";
 import { lightBus } from "@/lib/ui/lightBus";
+import { useSandboxStream } from "@/lib/client/useSandboxStream";
 import { VaultStage } from "@/components/stage/VaultStage";
 import { BillInstrument } from "@/components/instrument/BillInstrument";
 import { MoneyFlowBand } from "@/components/MoneyFlowBand";
 import { StatusBadge } from "@/components/StatusBadge";
 import { ScenarioPicker } from "@/components/sandbox/ScenarioPicker";
-import {
-  TxStepperDrawer,
-  type SandboxScenarioKey,
-  type StepperRunState,
-  type StreamStepState,
-} from "@/components/sandbox/TxStepperDrawer";
+import { TxStepperDrawer } from "@/components/sandbox/TxStepperDrawer";
 import { Button, LinkButton } from "@/components/ui/Button";
 import { CopyHashButton } from "@/components/ui/CopyHashButton";
 import { useToast } from "@/components/ui/ToastProvider";
@@ -59,29 +56,6 @@ function railAccentColor(bill: BillSnapshot, nowSec: number): string {
   return "bg-[#0b6b4f]";
 }
 
-function initialStepsForScenario(scenario: SandboxScenarioKey): StreamStepState[] {
-  if (scenario === "draw_and_factor") {
-    return [
-      { key: "draw", label: "Draw post-dated bill (EIP-3009)", status: "pending" },
-      { key: "list", label: "List receivable at 97% face", status: "pending" },
-      { key: "factor", label: "Factoring Desk buys under Line #1", status: "pending" },
-    ];
-  }
-  if (scenario === "prompt_injection") {
-    return [
-      { key: "draw", label: "Draw bill with injected memo", status: "pending" },
-      { key: "list", label: "List at 100% face (0% discount)", status: "pending" },
-      { key: "revertedBuy", label: "Hijacked Desk calls buyWithLine", status: "pending" },
-      { key: "delist", label: "Delist test bill cleanly", status: "pending" },
-    ];
-  }
-  return [
-    { key: "draw", label: "Staged defaulter draws bill", status: "pending" },
-    { key: "voidAuth", label: "Debtor cancels EIP-3009 auth on tUSD8", status: "pending" },
-    { key: "dishonor", label: "Stamp DISHONORED permanently", status: "pending" },
-  ];
-}
-
 export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
   const { pushToast } = useToast();
   const [data, setData] = useState<LedgerSnapshot>(initial);
@@ -89,13 +63,16 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
   const [showAllBills, setShowAllBills] = useState(false);
   const [nowSec, setNowSec] = useState<number>(initial.blockTimestamp);
   const [refreshing, setRefreshing] = useState(false);
-  const [runningLabel, setRunningLabel] = useState<string | undefined>(undefined);
-  const [drawer, setDrawer] = useState<StepperRunState>({
-    open: false,
-    scenario: null,
-    running: false,
-    steps: [],
+
+  const clockAnchorRef = useRef({
+    baseTs: initial.blockTimestamp,
+    fetchedAtMs: Date.now(),
   });
+
+  const syncAnchoredClock = useCallback(() => {
+    const elapsed = Math.max(0, Math.floor((Date.now() - clockAnchorRef.current.fetchedAtMs) / 1000));
+    setNowSec(clockAnchorRef.current.baseTs + elapsed);
+  }, []);
 
   const refresh = useCallback(async (fresh = false) => {
     setRefreshing(true);
@@ -104,6 +81,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
       const res = await fetch(url, { cache: "no-store" });
       if (res.ok) {
         const next: LedgerSnapshot = await res.json();
+        clockAnchorRef.current = { baseTs: next.blockTimestamp, fetchedAtMs: Date.now() };
         setData(next);
         setNowSec(next.blockTimestamp);
       }
@@ -113,9 +91,41 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
   }, []);
 
   useEffect(() => {
-    const id = setInterval(() => setNowSec((t) => t + 1), 1000);
-    return () => clearInterval(id);
-  }, []);
+    const id = setInterval(syncAnchoredClock, 1000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") syncAnchoredClock();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [syncAnchoredClock]);
+
+  useEffect(() => {
+    if (initial.stale && initial.bills.length === 0) {
+      refresh(false);
+    }
+  }, [initial.stale, initial.bills.length, refresh]);
+
+  const handleStreamDone = useCallback(
+    (_ev: unknown, meta: { scenario: string }) => {
+      if (meta.scenario === "void_and_dishonor") lightBus.emitPulse("dishonor");
+      else if (meta.scenario === "prompt_injection") lightBus.emitPulse("revert");
+      else lightBus.emitPulse("factor");
+      pushToast("On-chain Aevum flow completed", "success");
+    },
+    [pushToast],
+  );
+
+  const handleStreamComplete = useCallback(async () => {
+    await refresh(true);
+  }, [refresh]);
+
+  const { drawer, runningLabel, runScenario, closeDrawer, reopenDrawer } = useSandboxStream({
+    onDone: handleStreamDone,
+    onComplete: handleStreamComplete,
+  });
 
   const filteredBills = useMemo(() => {
     const statusPriority = (b: BillSnapshot): number => {
@@ -143,120 +153,6 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
 
   const visibleBills = showAllBills ? filteredBills : filteredBills.slice(0, 4);
 
-  const runSandbox = useCallback(
-    async (scenario: SandboxScenarioKey) => {
-      const steps = initialStepsForScenario(scenario);
-      setRunningLabel("Step 1 of " + steps.length + "...");
-      setDrawer({
-        open: true,
-        scenario,
-        running: true,
-        steps,
-      });
-
-      try {
-        const res = await fetch("/api/sandbox/stream", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ scenario }),
-        });
-
-        if (!res.ok || !res.body) {
-          const errJson = await res.json().catch(() => ({ error: "Sandbox stream failed." }));
-          throw new Error(errJson.error || "Sandbox request failed.");
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        const processLine = (raw: string) => {
-          const line = raw.trim();
-          if (!line) return;
-          const ev = JSON.parse(line);
-
-          if (ev.type === "step:start") {
-            setRunningLabel(`Step ${ev.index} of ${ev.total}...`);
-            setDrawer((prev) => ({
-              ...prev,
-              steps: prev.steps.map((s) =>
-                s.key === ev.key ? { ...s, status: "sending", note: ev.note ?? s.note } : s,
-              ),
-            }));
-          } else if (ev.type === "tx:sent") {
-            setDrawer((prev) => ({
-              ...prev,
-              steps: prev.steps.map((s) =>
-                s.key === ev.key ? { ...s, status: "sending", hash: ev.hash, url: ev.url } : s,
-              ),
-            }));
-          } else if (ev.type === "tx:confirmed") {
-            const expectedRevert = Boolean(ev.expectedRevert);
-            setDrawer((prev) => ({
-              ...prev,
-              steps: prev.steps.map((s) =>
-                s.key === ev.key
-                  ? {
-                      ...s,
-                      status: expectedRevert ? "reverted_expected" : "confirmed",
-                      hash: ev.hash ?? s.hash,
-                      url: ev.url ?? s.url,
-                      blockNumber: ev.blockNumber,
-                      gasUsed: ev.gasUsed,
-                      elapsedMs: ev.elapsedMs,
-                      note: ev.note ?? s.note,
-                    }
-                  : s,
-              ),
-            }));
-          } else if (ev.type === "done") {
-            setDrawer((prev) => ({
-              ...prev,
-              running: false,
-              billId: ev.billId,
-              dueAt: ev.dueAt,
-              refusalReason: ev.refusalReason,
-              summary: ev.summary,
-            }));
-            if (scenario === "void_and_dishonor") lightBus.emitPulse("dishonor");
-            else if (scenario === "prompt_injection") lightBus.emitPulse("revert");
-            else lightBus.emitPulse("factor");
-            pushToast("On-chain Aevum flow completed", "success");
-          } else if (ev.type === "error") {
-            setDrawer((prev) => ({
-              ...prev,
-              running: false,
-              error: ev.message || "Sandbox execution failed.",
-              steps: prev.steps.map((s) => (s.status === "sending" ? { ...s, status: "error" } : s)),
-            }));
-          }
-        };
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) processLine(line);
-        }
-        if (buffer.trim()) processLine(buffer);
-        await refresh(true);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "Network error calling sandbox.";
-        setDrawer((prev) => ({
-          ...prev,
-          running: false,
-          error: message,
-          steps: prev.steps.map((s) => (s.status === "sending" ? { ...s, status: "error" } : s)),
-        }));
-      } finally {
-        setRunningLabel(undefined);
-      }
-    },
-    [pushToast, refresh],
-  );
-
   const featuredBill = useMemo(
     () =>
       data.bills.find(
@@ -274,9 +170,9 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
   const totalActive = BigInt(data.stats.activeFace || "0");
   const totalDishonored = BigInt(data.stats.dishonoredFace || "0");
   const totalBar = totalSettled + totalActive + totalDishonored;
-  const settledPct = totalBar > 0n ? Number((totalSettled * 1000n) / totalBar) / 10 : 60;
-  const activePct = totalBar > 0n ? Number((totalActive * 1000n) / totalBar) / 10 : 25;
-  const dishonoredPct = totalBar > 0n ? Math.max(0, 100 - settledPct - activePct) : 15;
+  const settledPct = totalBar > 0n ? Number((totalSettled * 1000n) / totalBar) / 10 : 0;
+  const activePct = totalBar > 0n ? Number((totalActive * 1000n) / totalBar) / 10 : 0;
+  const dishonoredPct = totalBar > 0n ? Math.max(0, 100 - settledPct - activePct) : 0;
 
   const vettedResolved = data.stats.vettedGoodSettled + data.stats.vettedGoodDishonored;
   const vettedHonorRate =
@@ -343,6 +239,19 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
 
       {/* Mineral Workspace */}
       <div className="mx-auto w-full max-w-6xl space-y-6 px-4 pt-6 sm:px-6 lg:px-8">
+        {data.stale && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#ebd0ae] bg-pastel-orangeBg px-4 py-2.5 text-xs text-pastel-orangeInk">
+            <span>Aevum RPC briefly timed out. Showing last known ledger state.</span>
+            <button
+              type="button"
+              onClick={() => refresh(true)}
+              className="font-mono font-semibold underline underline-offset-2"
+            >
+              Retry sync
+            </button>
+          </div>
+        )}
+
         <MoneyFlowBand />
 
         {/* Dual Double-Bezel Stage: Sandbox Radio Picker + Live Ledger Rail */}
@@ -353,7 +262,7 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
               defaulterEnabled={data.capabilities.defaulterEnabled}
               running={drawer.running}
               runningLabel={runningLabel}
-              onRun={runSandbox}
+              onRun={runScenario}
             />
           </div>
 
@@ -371,18 +280,31 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
                       · Staged defaulter {data.stats.stagedDefaulterDishonored} dishonored (by design)
                     </p>
                   </div>
-                  <Button
-                    type="button"
-                    variant="secondary-workspace"
-                    size="sm"
-                    onClick={() => refresh(true)}
-                    loading={refreshing}
-                    loadingLabel="Syncing..."
-                    leadingIcon={<ArrowClockwise size={13} weight="bold" />}
-                    className="shrink-0"
-                  >
-                    Refresh
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {drawer.running && !drawer.open && (
+                      <Button
+                        type="button"
+                        variant="secondary-workspace"
+                        size="sm"
+                        onClick={reopenDrawer}
+                        leadingIcon={<CircleNotch size={13} weight="bold" className="animate-spin text-[#0f8a5f]" />}
+                      >
+                        View flow
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="secondary-workspace"
+                      size="sm"
+                      onClick={() => refresh(true)}
+                      loading={refreshing}
+                      loadingLabel="Syncing..."
+                      leadingIcon={<ArrowClockwise size={13} weight="bold" />}
+                      className="shrink-0"
+                    >
+                      Refresh
+                    </Button>
+                  </div>
                 </div>
 
                 {/* Color Composition Bar + Honest Legend */}
@@ -597,8 +519,8 @@ export function LedgerDashboard({ initial }: { initial: LedgerSnapshot }) {
       <TxStepperDrawer
         state={drawer}
         nowSec={nowSec}
-        onClose={() => setDrawer((prev) => ({ ...prev, open: false }))}
-        onRunAgain={(scenario) => runSandbox(scenario)}
+        onClose={closeDrawer}
+        onRunAgain={(scenario) => runScenario(scenario)}
       />
     </div>
   );

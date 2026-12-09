@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   ArrowCounterClockwise,
   ArrowRight,
@@ -65,13 +65,42 @@ interface TxStepperDrawerProps {
 }
 
 export function TxStepperDrawer({ state, nowSec, onClose, onRunAgain }: TxStepperDrawerProps) {
+  const asideRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!state.open) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    closeBtnRef.current?.focus();
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (e.key === "Tab" && asideRef.current) {
+        const focusable = asideRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
+
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      previousFocusRef.current?.focus();
+    };
   }, [state.open, onClose]);
 
   if (!state.open || !state.scenario) return null;
@@ -90,7 +119,10 @@ export function TxStepperDrawer({ state, nowSec, onClose, onRunAgain }: TxSteppe
       />
 
       {/* Sovereign Vault Emerald Drawer */}
-      <aside className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-[#e6c77e]/30 bg-[#062C24] text-vault-text shadow-[-24px_0_60px_rgba(2,16,12,0.7)]">
+      <aside
+        ref={asideRef}
+        className="relative z-10 flex h-full w-full max-w-md flex-col border-l border-[#e6c77e]/30 bg-[#062C24] text-vault-text shadow-[-24px_0_60px_rgba(2,16,12,0.7)]"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
           <div className="min-w-0">
@@ -106,10 +138,11 @@ export function TxStepperDrawer({ state, nowSec, onClose, onRunAgain }: TxSteppe
             <p className="mt-1 text-xs leading-relaxed text-vault-muted">{meta.subtitle}</p>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="Close drawer"
-            className="rounded-lg border border-white/15 bg-white/5 p-1.5 text-vault-muted transition-colors hover:bg-white/10 hover:text-white"
+            className="rounded-lg border border-white/15 bg-white/5 p-1.5 text-vault-muted transition-colors hover:bg-white/10 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-vault-mint"
           >
             <X size={16} weight="bold" />
           </button>

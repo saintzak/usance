@@ -16,7 +16,8 @@ import {
   type Hex,
 } from "@usance/sdk";
 import { CHAIN_CONFIG, USANCE_ADDRESS } from "@/lib/config";
-import { connectBrowserWallet, signTypedDataWithWallet } from "@/lib/client/wallet";
+import { signTypedDataWithWallet } from "@/lib/client/wallet";
+import { fetchLatestChainTimestamp, useWallet } from "@/lib/client/WalletProvider";
 import { BillInstrument } from "@/components/instrument/BillInstrument";
 import { Button } from "@/components/ui/Button";
 import { CopyHashButton } from "@/components/ui/CopyHashButton";
@@ -41,7 +42,12 @@ function formatReadableTimestamp(ms: number): string {
   );
 }
 
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const MIN_RELAY_FACE = 1_000n; // 0.001 tUSD8
+const MAX_RELAY_FACE = 5_000_000n; // 5.00 tUSD8
+
 export default function IssueBillPage() {
+  const { account: walletAddr, connecting, walletError, connect } = useWallet();
   const [supplier, setSupplier] = useState("");
   const [faceInput, setFaceInput] = useState("0.05");
   const [termSeconds, setTermSeconds] = useState(180);
@@ -49,7 +55,6 @@ export default function IssueBillPage() {
   const [invoiceRef, setInvoiceRef] = useState("INV-2026-041");
   const [debtorAgentId, setDebtorAgentId] = useState("");
 
-  const [walletAddr, setWalletAddr] = useState<Address | null>(null);
   const [clientNowMs, setClientNowMs] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,11 +84,9 @@ export default function IssueBillPage() {
 
   async function handleConnect() {
     setError(null);
-    try {
-      const res = await connectBrowserWallet();
-      setWalletAddr(res.address);
-    } catch (err) {
-      setError(toPlainError(err));
+    const res = await connect();
+    if (!res && walletError) {
+      setError(walletError);
     }
   }
 
@@ -102,15 +105,41 @@ export default function IssueBillPage() {
       return;
     }
 
-    if (!/^0x[0-9a-fA-F]{40}$/.test(supplier.trim())) {
+    const trimmedSupplier = supplier.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(trimmedSupplier)) {
       setError("Enter a valid 42-character supplier address (0x...).");
+      return;
+    }
+    if (trimmedSupplier.toLowerCase() === ZERO_ADDRESS) {
+      setError("Supplier address cannot be the zero address.");
+      return;
+    }
+    if (trimmedSupplier.toLowerCase() === walletAddr.toLowerCase()) {
+      setError("Supplier address cannot be the same as your buyer wallet.");
+      return;
+    }
+
+    let face: bigint;
+    try {
+      face = parseUsd8(faceInput.trim());
+    } catch {
+      setError("Enter a valid face value between 0.001 and 5.00 tUSD8.");
+      return;
+    }
+    if (face < MIN_RELAY_FACE || face > MAX_RELAY_FACE) {
+      setError("Relayed face value must be between 0.001 and 5.00 tUSD8.");
+      return;
+    }
+
+    const trimmedAgentId = debtorAgentId.trim();
+    if (trimmedAgentId.length > 0 && (!/^\d+$/.test(trimmedAgentId) || BigInt(trimmedAgentId) === 0n)) {
+      setError("Buyer ERC-8004 Agent ID must be a positive whole number, or leave it blank.");
       return;
     }
 
     setSubmitting(true);
     try {
-      const face = parseUsd8(faceInput);
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = await fetchLatestChainTimestamp();
       const dueAt = nowSec + Number(termSeconds);
       const payBy = dueAt + Math.max(MIN_GRACE_WINDOW, Number(graceSeconds));
       const salt = generateSalt32();
@@ -118,12 +147,12 @@ export default function IssueBillPage() {
         JSON.stringify({ ref: invoiceRef.trim() || "INV-CUSTOM", face: faceInput, issuedAt: nowSec }),
         salt,
       );
-      const useAgentId = debtorAgentId.trim().length > 0 && /^\d+$/.test(debtorAgentId.trim());
-      const agentIdBig = useAgentId ? BigInt(debtorAgentId.trim()) : 0n;
+      const useAgentId = trimmedAgentId.length > 0;
+      const agentIdBig = useAgentId ? BigInt(trimmedAgentId) : 0n;
 
       const terms = {
         debtor: walletAddr,
-        supplier: supplier.trim() as Address,
+        supplier: trimmedSupplier as Address,
         face,
         dueAt,
         payBy,
@@ -318,12 +347,12 @@ export default function IssueBillPage() {
               />
             </div>
 
-            {error && (
+            {(error || walletError) && (
               <div
                 role="alert"
                 className="rounded-xl border border-[#ecc0ba] bg-pastel-redBg px-4 py-3 text-xs text-pastel-redInk"
               >
-                {error}
+                {error || walletError}
               </div>
             )}
 
@@ -333,6 +362,8 @@ export default function IssueBillPage() {
                 variant="primary-workspace"
                 size="lg"
                 disabled={!CHAIN_CONFIG.isConfigured}
+                loading={connecting}
+                loadingLabel="Connecting wallet..."
                 leadingIcon={<Wallet size={16} weight="duotone" />}
                 trailingIcon={<ArrowRight size={14} weight="bold" />}
                 trailingCircle

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { toPlainError } from "@usance/sdk";
 import { readBillDetail, readCreditLine } from "@/lib/server/ledger";
+import { isValidUint256String } from "@/lib/server/validation";
 import { PRIMARY_LINE_ID } from "@/lib/config";
 
 export const dynamic = "force-dynamic";
@@ -8,7 +9,7 @@ export const dynamic = "force-dynamic";
 export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await context.params;
-    if (!/^\d+$/.test(id)) {
+    if (!isValidUint256String(id)) {
       return NextResponse.json({ error: "Invalid bill ID format." }, { status: 400 });
     }
     const [detail, primaryLine] = await Promise.all([
@@ -23,6 +24,6 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
       { headers: { "cache-control": "no-store" } },
     );
   } catch (err) {
-    return NextResponse.json({ error: toPlainError(err) }, { status: 500 });
+    return NextResponse.json({ error: toPlainError(err) }, { status: 502 });
   }
 }

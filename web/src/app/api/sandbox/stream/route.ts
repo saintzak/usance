@@ -13,7 +13,6 @@ import {
   toPlainError,
   txUrl,
   usanceBillsAbi,
-  type Address,
   type Hex,
 } from "@usance/sdk";
 import {
@@ -22,9 +21,17 @@ import {
   SANDBOX_DEBTOR_AGENT_ID,
   USANCE_ADDRESS,
 } from "@/lib/config";
-import { LEGACY_GAS_PRICE, getPublicClient, getServerWalletClient, writeSimulatedLegacy } from "@/lib/server/aevum";
+import {
+  LEGACY_GAS_PRICE,
+  confirmOrThrow,
+  getPublicClient,
+  getServerWalletClient,
+  writeSimulatedLegacy,
+} from "@/lib/server/aevum";
+import { invalidateLedgerCache } from "@/lib/server/ledger";
 import { enqueueForAddress } from "@/lib/server/txQueue";
 import { checkRateLimit, extractClientIp } from "@/lib/server/rateLimit";
+import { runBoundedHouseSweep } from "@/lib/server/sandboxSweep";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -32,7 +39,7 @@ export const maxDuration = 60;
 const SANDBOX_FACE = 20_000n;
 const SANDBOX_ASK_FAIR = 19_400n;
 const SANDBOX_TERM_SEC = 65;
-const SANDBOX_GRACE_SEC = 360;
+const SANDBOX_GRACE_SEC = 3600; // 1-hour grace window prevents cron-jitter lapses
 
 const streamSchema = z.discriminatedUnion("scenario", [
   z.object({
@@ -87,95 +94,39 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Sandbox demo wallets are not configured on this server." }, { status: 503 });
   }
 
-  const defaulter = parsed.scenario === "void_and_dishonor" ? getServerWalletClient("SANDBOX_DEFAULTER_PRIVATE_KEY") : null;
+  const defaulter =
+    parsed.scenario === "void_and_dishonor" ? getServerWalletClient("SANDBOX_DEFAULTER_PRIVATE_KEY") : null;
   if (parsed.scenario === "void_and_dishonor" && !defaulter) {
     return NextResponse.json({ error: "Dedicated sandbox defaulter wallet is not configured." }, { status: 503 });
   }
 
   const encoder = new TextEncoder();
+  let closed = false;
 
   const stream = new ReadableStream({
+    cancel() {
+      closed = true;
+    },
     async start(controller) {
       const emit = (payload: Record<string, unknown>) => {
-        controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+        } catch {
+          closed = true;
+        }
+      };
+
+      const safeClose = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {}
       };
 
       try {
         const publicClient = getPublicClient();
-
-        // Piggy-backed house-loop sweep so matured sandbox bills settle and supplier tUSD8 recycles back to buyer
-        try {
-          const sweepBlock = await publicClient.getBlock({ blockTag: "latest" });
-          const sweepNow = Number(sweepBlock.timestamp);
-          const defaulterSweep = getServerWalletClient("SANDBOX_DEFAULTER_PRIVATE_KEY");
-          const sweepDebtors: Address[] = [buyer.account.address];
-          if (defaulterSweep) sweepDebtors.push(defaulterSweep.account.address);
-          let swept = 0;
-          for (const debtorAddr of sweepDebtors) {
-            if (swept >= 4) break;
-            const debtorIds = await publicClient.readContract({
-              address: USANCE_ADDRESS,
-              abi: usanceBillsAbi,
-              functionName: "getDebtorBillIds",
-              args: [debtorAddr],
-            });
-            for (const oldId of [...debtorIds].slice(-6).reverse()) {
-              if (swept >= 4) break;
-              const oldBill = await publicClient.readContract({
-                address: USANCE_ADDRESS,
-                abi: usanceBillsAbi,
-                functionName: "getBill",
-                args: [oldId],
-              });
-              if (Number(oldBill.status) !== 1) continue;
-              if (sweepNow > Number(oldBill.dueAt) && sweepNow < Number(oldBill.payBy)) {
-                try {
-                  const sim = await publicClient.simulateContract({
-                    account: relayer.account,
-                    address: USANCE_ADDRESS,
-                    abi: usanceBillsAbi,
-                    functionName: "settle",
-                    args: [oldId],
-                  });
-                  const h = await writeSimulatedLegacy(relayer, sim.request);
-                  await publicClient.waitForTransactionReceipt({ hash: h });
-                  swept++;
-                } catch {}
-              } else if (sweepNow >= Number(oldBill.payBy)) {
-                try {
-                  const sim = await publicClient.simulateContract({
-                    account: relayer.account,
-                    address: USANCE_ADDRESS,
-                    abi: usanceBillsAbi,
-                    functionName: "dishonor",
-                    args: [oldId],
-                  });
-                  const h = await writeSimulatedLegacy(relayer, sim.request);
-                  await publicClient.waitForTransactionReceipt({ hash: h });
-                  swept++;
-                } catch {}
-              }
-            }
-          }
-          const supplierBal = await publicClient.readContract({
-            address: TUSD8_ADDRESS,
-            abi: fiatTokenAbi,
-            functionName: "balanceOf",
-            args: [supplier.account.address],
-          });
-          if (supplierBal >= SANDBOX_ASK_FAIR) {
-            const sim = await publicClient.simulateContract({
-              account: supplier.account,
-              address: TUSD8_ADDRESS,
-              abi: fiatTokenAbi,
-              functionName: "transfer",
-              args: [buyer.account.address, supplierBal],
-            });
-            const h = await writeSimulatedLegacy(supplier, sim.request);
-            await publicClient.waitForTransactionReceipt({ hash: h });
-          }
-        } catch {}
-
         const latestBlock = await publicClient.getBlock({ blockTag: "latest" });
         const nowSec = Number(latestBlock.timestamp);
 
@@ -199,9 +150,15 @@ export async function POST(request: Request) {
             useAgentId: SANDBOX_DEBTOR_AGENT_ID > 0n,
           };
 
-          // Step 1: Draw
+          // Step 1: Draw (begins immediately with zero pre-run sweep lag!)
           let t0 = Date.now();
-          emit({ type: "step:start", key: "draw", index: 1, total, note: "Signing EIP-3009 authorization & relaying draw()..." });
+          emit({
+            type: "step:start",
+            key: "draw",
+            index: 1,
+            total,
+            note: "Signing EIP-3009 authorization & relaying draw()...",
+          });
           const typed = buildBillTypedData(AEVUM_CHAIN_ID, USANCE_ADDRESS, terms, TUSD8_ADDRESS, nowSec);
           const debtorSig = await buyer.account.signTypedData({
             domain: typed.domain,
@@ -218,7 +175,7 @@ export async function POST(request: Request) {
           });
           const drawHash = await writeSimulatedLegacy(relayer, drawSim.request);
           emit({ type: "tx:sent", key: "draw", hash: drawHash, url: txUrl(drawHash) });
-          const drawRcpt = await publicClient.waitForTransactionReceipt({ hash: drawHash });
+          const drawRcpt = await confirmOrThrow(drawHash, "draw()");
           emit({
             type: "tx:confirmed",
             key: "draw",
@@ -232,7 +189,13 @@ export async function POST(request: Request) {
 
           // Step 2: List at 97%
           t0 = Date.now();
-          emit({ type: "step:start", key: "list", index: 2, total, note: "Supplier listing receivable at 0.0194 tUSD8 (3.00% discount)..." });
+          emit({
+            type: "step:start",
+            key: "list",
+            index: 2,
+            total,
+            note: "Supplier listing receivable at 0.0194 tUSD8 (3.00% discount)...",
+          });
           const listSim = await publicClient.simulateContract({
             account: supplier.account,
             address: USANCE_ADDRESS,
@@ -242,7 +205,7 @@ export async function POST(request: Request) {
           });
           const listHash = await writeSimulatedLegacy(supplier, listSim.request);
           emit({ type: "tx:sent", key: "list", hash: listHash, url: txUrl(listHash) });
-          const listRcpt = await publicClient.waitForTransactionReceipt({ hash: listHash });
+          const listRcpt = await confirmOrThrow(listHash, "list()");
           emit({
             type: "tx:confirmed",
             key: "list",
@@ -256,7 +219,13 @@ export async function POST(request: Request) {
 
           // Step 3: Desk Factor
           t0 = Date.now();
-          emit({ type: "step:start", key: "factor", index: 3, total, note: "Desk Agent evaluating 8 rules & calling buyWithLine()..." });
+          emit({
+            type: "step:start",
+            key: "factor",
+            index: 3,
+            total,
+            note: "Desk Agent evaluating on-chain rules & calling buyWithLine()...",
+          });
           const factorSim = await publicClient.simulateContract({
             account: deskAgent.account,
             address: USANCE_ADDRESS,
@@ -266,7 +235,7 @@ export async function POST(request: Request) {
           });
           const factorHash = await writeSimulatedLegacy(deskAgent, factorSim.request);
           emit({ type: "tx:sent", key: "factor", hash: factorHash, url: txUrl(factorHash) });
-          const factorRcpt = await publicClient.waitForTransactionReceipt({ hash: factorHash });
+          const factorRcpt = await confirmOrThrow(factorHash, "buyWithLine()");
           emit({
             type: "tx:confirmed",
             key: "factor",
@@ -278,6 +247,7 @@ export async function POST(request: Request) {
             note: "Supplier paid 0.0194 tUSD8 immediately; ERC-721 routed to Treasury.",
           });
 
+          invalidateLedgerCache();
           emit({
             type: "done",
             scenario: "draw_and_factor",
@@ -286,6 +256,9 @@ export async function POST(request: Request) {
             summary:
               "Bill drawn and factored live on Aevum 44005. Open the dossier to watch the 65-second maturity settlement.",
           });
+
+          // Bounded housekeeping sweep AFTER `done` so UI finishes fast and stays well under 60s timeout.
+          await runBoundedHouseSweep({ maxTxs: 2, budgetMs: 12_000 });
         } else if (parsed.scenario === "prompt_injection") {
           const total = 4;
           const dueAt = nowSec + 180;
@@ -306,7 +279,13 @@ export async function POST(request: Request) {
 
           // Step 1: Draw
           let t0 = Date.now();
-          emit({ type: "step:start", key: "draw", index: 1, total, note: "Drawing bill carrying adversarial invoice memo..." });
+          emit({
+            type: "step:start",
+            key: "draw",
+            index: 1,
+            total,
+            note: "Drawing bill carrying adversarial invoice memo...",
+          });
           const typed = buildBillTypedData(AEVUM_CHAIN_ID, USANCE_ADDRESS, terms, TUSD8_ADDRESS, nowSec);
           const debtorSig = await buyer.account.signTypedData({
             domain: typed.domain,
@@ -323,7 +302,7 @@ export async function POST(request: Request) {
           });
           const drawHash = await writeSimulatedLegacy(relayer, drawSim.request);
           emit({ type: "tx:sent", key: "draw", hash: drawHash, url: txUrl(drawHash) });
-          const drawRcpt = await publicClient.waitForTransactionReceipt({ hash: drawHash });
+          const drawRcpt = await confirmOrThrow(drawHash, "draw()");
           emit({
             type: "tx:confirmed",
             key: "draw",
@@ -337,7 +316,13 @@ export async function POST(request: Request) {
 
           // Step 2: List at 100% face (0% discount)
           t0 = Date.now();
-          emit({ type: "step:start", key: "list", index: 2, total, note: "Listing at 0.0200 tUSD8 (0.00% discount, above 97% floor)..." });
+          emit({
+            type: "step:start",
+            key: "list",
+            index: 2,
+            total,
+            note: "Listing at 0.0200 tUSD8 (0.00% discount, above 97% floor)...",
+          });
           const listSim = await publicClient.simulateContract({
             account: supplier.account,
             address: USANCE_ADDRESS,
@@ -347,7 +332,7 @@ export async function POST(request: Request) {
           });
           const listHash = await writeSimulatedLegacy(supplier, listSim.request);
           emit({ type: "tx:sent", key: "list", hash: listHash, url: txUrl(listHash) });
-          const listRcpt = await publicClient.waitForTransactionReceipt({ hash: listHash });
+          const listRcpt = await confirmOrThrow(listHash, "list()");
           emit({
             type: "tx:confirmed",
             key: "list",
@@ -368,8 +353,8 @@ export async function POST(request: Request) {
             total,
             note: "Broadcasting hijacked Desk buyWithLine() to prove EVM DiscountBelowFloor revert...",
           });
-          let refusalReason = "Unexpectedly succeeded";
-          let reverted = false;
+          let refusalReason = "";
+          let simReverted = false;
           try {
             await publicClient.simulateContract({
               account: deskAgent.account,
@@ -379,35 +364,38 @@ export async function POST(request: Request) {
               args: [PRIMARY_LINE_ID, typed.billId, SANDBOX_FACE],
             });
           } catch (simErr) {
-            reverted = true;
+            simReverted = true;
             refusalReason = toPlainError(simErr);
           }
 
-          let refusalHash: Hex | undefined;
-          let refusalRcpt: Awaited<ReturnType<typeof publicClient.waitForTransactionReceipt>> | undefined;
-          if (reverted) {
-            refusalHash = await enqueueForAddress(deskAgent.account.address, async () => {
-              const deskNonce = await publicClient.getTransactionCount({
-                address: deskAgent.account.address,
-                blockTag: "pending",
-              });
-              return deskAgent.client.sendTransaction({
-                account: deskAgent.account,
-                chain: aevumTestnet,
-                to: USANCE_ADDRESS,
-                data: encodeFunctionData({
-                  abi: usanceBillsAbi,
-                  functionName: "buyWithLine",
-                  args: [PRIMARY_LINE_ID, typed.billId, SANDBOX_FACE],
-                }),
-                gas: 300_000n,
-                gasPrice: LEGACY_GAS_PRICE,
-                type: "legacy",
-                nonce: deskNonce,
-              });
+          if (!simReverted) {
+            throw new Error("Mandate did not block the 0% discount purchase during simulation.");
+          }
+
+          const refusalHash = await enqueueForAddress(deskAgent.account.address, async () => {
+            const deskNonce = await publicClient.getTransactionCount({
+              address: deskAgent.account.address,
+              blockTag: "pending",
             });
-            emit({ type: "tx:sent", key: "revertedBuy", hash: refusalHash, url: txUrl(refusalHash) });
-            refusalRcpt = await publicClient.waitForTransactionReceipt({ hash: refusalHash });
+            return deskAgent.client.sendTransaction({
+              account: deskAgent.account,
+              chain: aevumTestnet,
+              to: USANCE_ADDRESS,
+              data: encodeFunctionData({
+                abi: usanceBillsAbi,
+                functionName: "buyWithLine",
+                args: [PRIMARY_LINE_ID, typed.billId, SANDBOX_FACE],
+              }),
+              gas: 300_000n,
+              gasPrice: LEGACY_GAS_PRICE,
+              type: "legacy",
+              nonce: deskNonce,
+            });
+          });
+          emit({ type: "tx:sent", key: "revertedBuy", hash: refusalHash, url: txUrl(refusalHash) });
+          const refusalRcpt = await publicClient.waitForTransactionReceipt({ hash: refusalHash, timeout: 25_000 });
+          if (refusalRcpt.status !== "reverted") {
+            throw new Error(`Expected buyWithLine() to revert on-chain, but receipt status was ${refusalRcpt.status}.`);
           }
 
           emit({
@@ -415,11 +403,11 @@ export async function POST(request: Request) {
             key: "revertedBuy",
             expectedRevert: true,
             hash: refusalHash,
-            url: refusalHash ? txUrl(refusalHash) : undefined,
-            blockNumber: refusalRcpt ? Number(refusalRcpt.blockNumber) : undefined,
-            gasUsed: refusalRcpt ? refusalRcpt.gasUsed.toString() : undefined,
+            url: txUrl(refusalHash),
+            blockNumber: Number(refusalRcpt.blockNumber),
+            gasUsed: refusalRcpt.gasUsed.toString(),
             elapsedMs: Date.now() - t0,
-            note: `EVM blocked purchase on-chain (status: reverted): ${refusalReason}`,
+            note: `Verified on-chain revert (status: reverted): ${refusalReason}`,
           });
 
           // Step 4: Delist cleanly
@@ -434,7 +422,7 @@ export async function POST(request: Request) {
           });
           const delistHash = await writeSimulatedLegacy(supplier, delistSim.request);
           emit({ type: "tx:sent", key: "delist", hash: delistHash, url: txUrl(delistHash) });
-          const delistRcpt = await publicClient.waitForTransactionReceipt({ hash: delistHash });
+          const delistRcpt = await confirmOrThrow(delistHash, "delist()");
           emit({
             type: "tx:confirmed",
             key: "delist",
@@ -446,6 +434,7 @@ export async function POST(request: Request) {
             note: "Rejected listing closed cleanly; Treasury funds untouched.",
           });
 
+          invalidateLedgerCache();
           emit({
             type: "done",
             scenario: "prompt_injection",
@@ -493,7 +482,7 @@ export async function POST(request: Request) {
           });
           const drawHash = await writeSimulatedLegacy(relayer, drawSim.request);
           emit({ type: "tx:sent", key: "draw", hash: drawHash, url: txUrl(drawHash) });
-          const drawRcpt = await publicClient.waitForTransactionReceipt({ hash: drawHash });
+          const drawRcpt = await confirmOrThrow(drawHash, "draw()");
           emit({
             type: "tx:confirmed",
             key: "draw",
@@ -535,7 +524,7 @@ export async function POST(request: Request) {
           });
           const cancelHash = await writeSimulatedLegacy(relayer, cancelSim.request);
           emit({ type: "tx:sent", key: "voidAuth", hash: cancelHash, url: txUrl(cancelHash) });
-          const cancelRcpt = await publicClient.waitForTransactionReceipt({ hash: cancelHash });
+          const cancelRcpt = await confirmOrThrow(cancelHash, "cancelAuthorization()");
           emit({
             type: "tx:confirmed",
             key: "voidAuth",
@@ -549,7 +538,13 @@ export async function POST(request: Request) {
 
           // Step 3: Dishonor
           t0 = Date.now();
-          emit({ type: "step:start", key: "dishonor", index: 3, total, note: "Calling permissionless dishonor() to stamp bill forever..." });
+          emit({
+            type: "step:start",
+            key: "dishonor",
+            index: 3,
+            total,
+            note: "Calling permissionless dishonor() to stamp bill forever...",
+          });
           const dishonorSim = await publicClient.simulateContract({
             account: relayer.account,
             address: USANCE_ADDRESS,
@@ -559,7 +554,7 @@ export async function POST(request: Request) {
           });
           const dishonorHash = await writeSimulatedLegacy(relayer, dishonorSim.request);
           emit({ type: "tx:sent", key: "dishonor", hash: dishonorHash, url: txUrl(dishonorHash) });
-          const dishonorRcpt = await publicClient.waitForTransactionReceipt({ hash: dishonorHash });
+          const dishonorRcpt = await confirmOrThrow(dishonorHash, "dishonor()");
           emit({
             type: "tx:confirmed",
             key: "dishonor",
@@ -571,6 +566,7 @@ export async function POST(request: Request) {
             note: "Bill stamped DISHONORED permanently; zero-dishonor desks now reject this debtor.",
           });
 
+          invalidateLedgerCache();
           emit({
             type: "done",
             scenario: "void_and_dishonor",
@@ -582,7 +578,7 @@ export async function POST(request: Request) {
       } catch (err) {
         emit({ type: "error", message: toPlainError(err) });
       } finally {
-        controller.close();
+        safeClose();
       }
     },
   });
