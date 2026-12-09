@@ -500,8 +500,10 @@ interface CachedLedger {
 let cachedLedger: CachedLedger | null = null;
 let lastGoodSnapshot: LedgerSnapshot | null = null;
 let inflightLedger: Promise<LedgerSnapshot> | null = null;
+let ledgerGen = 0;
 
 export function invalidateLedgerCache(): void {
+  ledgerGen += 1;
   cachedLedger = null;
 }
 
@@ -525,9 +527,12 @@ export async function readLedgerSnapshot(
     return inflightLedger;
   }
 
+  const myGen = ledgerGen;
   const run = buildLedgerSnapshot(maxBills)
     .then((snap) => {
-      cachedLedger = { fetchedAt: Date.now(), expiresAt: Date.now() + 8_000, maxBills, snapshot: snap };
+      if (myGen === ledgerGen) {
+        cachedLedger = { fetchedAt: Date.now(), expiresAt: Date.now() + 8_000, maxBills, snapshot: snap };
+      }
       lastGoodSnapshot = snap;
       return snap;
     })

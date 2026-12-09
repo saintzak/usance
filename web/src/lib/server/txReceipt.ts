@@ -28,8 +28,10 @@ export async function confirmReceiptOrThrow(
 
 export function classifyServerErrorStatus(err: unknown): number {
   if (err instanceof TxRevertedError) return 422;
+  const errName = err instanceof Error ? err.name : "";
+  if (errName === "HttpRequestError" || errName === "TimeoutError") return 502;
   const msg = err instanceof Error ? err.message : String(err);
-  if (/timeout|timed out|fetch failed|econn|enotfound|502|503|504|http request failed/i.test(msg)) {
+  if (/timeout|timed out|fetch failed|econn|enotfound|http request failed|\b50[234]\b/i.test(msg)) {
     return 502;
   }
   if (/not configured|not enabled/i.test(msg)) {

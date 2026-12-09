@@ -59,8 +59,9 @@ export async function runBoundedHouseSweep(opts: { maxTxs?: number; budgetMs?: n
       ),
     );
 
+    const minReserveMs = 8_000;
     for (const item of candidateBills) {
-      if (!item || sweptCount >= maxTxs || Date.now() - startedAt > budgetMs) break;
+      if (!item || sweptCount >= maxTxs || budgetMs - (Date.now() - startedAt) < minReserveMs) break;
       if (Number(item.bill.status) !== 1) continue;
       if (sweepNow > Number(item.bill.dueAt) && sweepNow < Number(item.bill.payBy)) {
         try {
@@ -72,7 +73,7 @@ export async function runBoundedHouseSweep(opts: { maxTxs?: number; budgetMs?: n
             args: [item.id],
           });
           const h = await writeSimulatedLegacy(relayer, sim.request);
-          await confirmOrThrow(h, "sweep settle()", 15_000);
+          await confirmOrThrow(h, "sweep settle()", minReserveMs);
           sweptCount++;
         } catch {}
       } else if (sweepNow >= Number(item.bill.payBy)) {
@@ -85,15 +86,15 @@ export async function runBoundedHouseSweep(opts: { maxTxs?: number; budgetMs?: n
             args: [item.id],
           });
           const h = await writeSimulatedLegacy(relayer, sim.request);
-          await confirmOrThrow(h, "sweep dishonor()", 15_000);
+          await confirmOrThrow(h, "sweep dishonor()", minReserveMs);
           sweptCount++;
         } catch {}
       }
     }
   } catch {}
 
-  // Closed-loop supplier tUSD8 recycling wrapped safely so a transient error never breaks scenarios.
-  if (Date.now() - startedAt <= budgetMs) {
+  // Closed-loop supplier tUSD8 recycling only if enough budget remains for confirmation.
+  if (budgetMs - (Date.now() - startedAt) >= 8_000) {
     try {
       const supplierBal = await publicClient.readContract({
         address: TUSD8_ADDRESS,
@@ -110,7 +111,7 @@ export async function runBoundedHouseSweep(opts: { maxTxs?: number; budgetMs?: n
           args: [buyer.account.address, supplierBal],
         });
         const sweepHash = await writeSimulatedLegacy(supplier, sweepSim.request);
-        await confirmOrThrow(sweepHash, "supplier recycle transfer()", 15_000);
+        await confirmOrThrow(sweepHash, "supplier recycle transfer()", 8_000);
         supplierRecycled = supplierBal.toString();
       }
     } catch {}

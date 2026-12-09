@@ -50,6 +50,7 @@ interface UseSandboxStreamOptions {
 export function useSandboxStream(options: UseSandboxStreamOptions = {}) {
   const { onDone, onComplete } = options;
   const runningRef = useRef(false);
+  const runIdRef = useRef(0);
   const [runningLabel, setRunningLabel] = useState<string | undefined>(undefined);
   const [drawer, setDrawer] = useState<StepperRunState>({
     open: false,
@@ -70,6 +71,7 @@ export function useSandboxStream(options: UseSandboxStreamOptions = {}) {
     async (scenario: SandboxScenarioKey) => {
       if (runningRef.current) return;
       runningRef.current = true;
+      const myRunId = ++runIdRef.current;
 
       const steps = initialStepsForScenario(scenario);
       setRunningLabel(`Step 1 of ${steps.length}...`);
@@ -81,10 +83,24 @@ export function useSandboxStream(options: UseSandboxStreamOptions = {}) {
       });
 
       let sawTerminal = false;
+      let completedCalled = false;
       let revertedHash: string | undefined;
       let revertedUrl: string | undefined;
 
+      const isCurrent = () => runIdRef.current === myRunId;
+
+      const releaseAndRefresh = () => {
+        if (!isCurrent()) return;
+        runningRef.current = false;
+        setRunningLabel(undefined);
+        if (!completedCalled) {
+          completedCalled = true;
+          void Promise.resolve(onComplete?.()).catch(() => {});
+        }
+      };
+
       const handleEvent = (ev: SandboxStreamEvent) => {
+        if (!isCurrent()) return;
         if (isTerminalStreamEvent(ev)) sawTerminal = true;
 
         if (ev.type === "step:start") {
@@ -137,6 +153,7 @@ export function useSandboxStream(options: UseSandboxStreamOptions = {}) {
             summary: ev.summary,
           }));
           onDone?.(ev, { scenario, revertedHash, revertedUrl });
+          releaseAndRefresh();
         } else if (ev.type === "error") {
           setDrawer((prev) => ({
             ...prev,
@@ -144,6 +161,7 @@ export function useSandboxStream(options: UseSandboxStreamOptions = {}) {
             error: ev.message || "Sandbox execution failed.",
             steps: prev.steps.map((s) => (s.status === "sending" ? { ...s, status: "error" } : s)),
           }));
+          releaseAndRefresh();
         }
       };
 
@@ -176,17 +194,17 @@ export function useSandboxStream(options: UseSandboxStreamOptions = {}) {
         const finalParsed = parseNdjsonChunk(carry, tail, true);
         for (const ev of finalParsed.events) handleEvent(ev);
 
-        if (!sawTerminal) {
+        if (!sawTerminal && isCurrent()) {
           setDrawer((prev) => ({
             ...prev,
             running: false,
             error: "Live stream ended before confirmation. Refresh the ledger to verify on-chain status.",
             steps: prev.steps.map((s) => (s.status === "sending" ? { ...s, status: "error" } : s)),
           }));
+          releaseAndRefresh();
         }
-
-        await onComplete?.();
       } catch (err) {
+        if (!isCurrent()) return;
         const message = toPlainError(err);
         setDrawer((prev) => ({
           ...prev,
@@ -194,9 +212,13 @@ export function useSandboxStream(options: UseSandboxStreamOptions = {}) {
           error: message,
           steps: prev.steps.map((s) => (s.status === "sending" ? { ...s, status: "error" } : s)),
         }));
-      } finally {
         runningRef.current = false;
         setRunningLabel(undefined);
+      } finally {
+        if (isCurrent() && !completedCalled) {
+          runningRef.current = false;
+          setRunningLabel(undefined);
+        }
       }
     },
     [onDone, onComplete],

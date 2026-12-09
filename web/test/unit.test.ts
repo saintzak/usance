@@ -12,6 +12,7 @@ import {
 import { isTerminalStreamEvent, parseNdjsonChunk } from "../src/lib/client/streamParser.ts";
 import { extractClientIp } from "../src/lib/server/rateLimit.ts";
 import { isValidUint256String } from "../src/lib/server/validation.ts";
+import { FORBIDDEN_PUBLIC_KEYS, validateServerPrivateKeyHex } from "../src/lib/server/keyGuard.ts";
 
 describe("web server & client hardening", () => {
   it("resolves accurate <=950-block windows across multi-day block-time drift", async () => {
@@ -116,6 +117,11 @@ describe("web server & client hardening", () => {
     );
 
     assert.equal(classifyServerErrorStatus(new Error("HTTP request failed: fetch failed")), 502);
+    assert.equal(classifyServerErrorStatus(new Error("Upstream returned 502 Bad Gateway")), 502);
+    assert.equal(
+      classifyServerErrorStatus(new Error("Bill 97424560641417502983412 reverted: BillNotActive")),
+      400,
+    );
     assert.equal(classifyServerErrorStatus(new Error("Relayer not configured")), 503);
     assert.equal(classifyServerErrorStatus(new Error("Invalid input")), 400);
   });
@@ -180,5 +186,23 @@ describe("web server & client hardening", () => {
     assert.equal(isValidUint256String("-1"), false);
     assert.equal(isValidUint256String("0x10"), false);
     assert.equal(isValidUint256String("9".repeat(90)), false);
+  });
+
+  it("refuses every public Foundry/Hardhat key and enforces exact 64-hex-char format", () => {
+    assert.equal(FORBIDDEN_PUBLIC_KEYS.length, 5);
+    for (const key of FORBIDDEN_PUBLIC_KEYS) {
+      assert.match(key, /^0x[0-9a-f]{64}$/, `forbidden key has wrong length/format: ${key}`);
+      assert.throws(
+        () => validateServerPrivateKeyHex(key, "RELAYER_PRIVATE_KEY"),
+        /public Anvil\/Hardhat key/,
+      );
+      assert.throws(
+        () => validateServerPrivateKeyHex(key.toUpperCase(), "RELAYER_PRIVATE_KEY"),
+        /public Anvil\/Hardhat key/,
+      );
+    }
+    const safeKey = `0x${"12".repeat(32)}`;
+    assert.equal(validateServerPrivateKeyHex(safeKey, "RELAYER_PRIVATE_KEY"), safeKey);
+    assert.throws(() => validateServerPrivateKeyHex("0x1234", "RELAYER_PRIVATE_KEY"), /malformed/);
   });
 });

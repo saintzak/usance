@@ -90,10 +90,8 @@ export async function POST(request: Request) {
       }),
     ]);
 
-    const suppliersSettled = Math.max(
-      debtorAddressRecord.uniqueSuppliersSettled,
-      debtorAgentRecord?.uniqueSuppliersSettled ?? 0,
-    );
+    // Mirrors UsanceBills.sol:489: minDistinctSuppliers checks addressRecords[bill.debtor].uniqueSuppliersSettled.
+    const suppliersSettled = debtorAddressRecord.uniqueSuppliersSettled;
 
     // Mirrors UsanceBills.sol:469-501 invariants 1:1
     const checks = [
@@ -131,7 +129,7 @@ export async function POST(request: Request) {
       },
       {
         rule: "Maximum term bound",
-        pass: line.maxTerm === 0 || remainingTermSec <= line.maxTerm,
+        pass: remainingTermSec <= line.maxTerm,
         detail: `Remaining ${Math.round(remainingTermSec / 60)}m vs max ${Math.round(line.maxTerm / 3600)}h`,
       },
       {

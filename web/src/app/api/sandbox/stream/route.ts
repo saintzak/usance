@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { encodeFunctionData } from "viem";
 import { z } from "zod";
 import {
@@ -256,9 +256,6 @@ export async function POST(request: Request) {
             summary:
               "Bill drawn and factored live on Aevum 44005. Open the dossier to watch the 65-second maturity settlement.",
           });
-
-          // Bounded housekeeping sweep AFTER `done` so UI finishes fast and stays well under 60s timeout.
-          await runBoundedHouseSweep({ maxTxs: 2, budgetMs: 12_000 });
         } else if (parsed.scenario === "prompt_injection") {
           const total = 4;
           const dueAt = nowSec + 180;
@@ -582,6 +579,14 @@ export async function POST(request: Request) {
       }
     },
   });
+
+  if (parsed.scenario === "draw_and_factor") {
+    after(async () => {
+      try {
+        await runBoundedHouseSweep({ maxTxs: 2, budgetMs: 18_000 });
+      } catch {}
+    });
+  }
 
   return new Response(stream, {
     status: 200,

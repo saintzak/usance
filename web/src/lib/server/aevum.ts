@@ -12,18 +12,10 @@ import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { aevumTestnet } from "@usance/sdk";
 import { RPC_URL } from "../config";
 import { enqueueForAddress } from "./txQueue";
+import { validateServerPrivateKeyHex } from "./keyGuard";
 import { classifyServerErrorStatus, confirmReceiptOrThrow, TxRevertedError } from "./txReceipt";
 
 export { classifyServerErrorStatus, confirmReceiptOrThrow, TxRevertedError };
-
-// Public Foundry/Hardhat default test private keys — strictly refused on live Aevum 44005.
-const FORBIDDEN_PUBLIC_KEYS = new Set([
-  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
-  "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
-  "0x7c852118294e51e653712a81e05800f419141751be58f605c3711e15141b007a6",
-  "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
-]);
 
 export const LEGACY_GAS_PRICE = 1_000_000_000n; // 1 gwei on Aevum Testnet
 
@@ -95,14 +87,7 @@ export async function writeSimulatedLegacy(
 export function getServerAccount(envKey: string): PrivateKeyAccount | null {
   const raw = process.env[envKey]?.trim();
   if (!raw) return null;
-  const normalized = (raw.startsWith("0x") ? raw : `0x${raw}`).toLowerCase() as Hex;
-  if (!/^0x[0-9a-f]{64}$/.test(normalized)) {
-    throw new Error(`${envKey} is malformed.`);
-  }
-  if (FORBIDDEN_PUBLIC_KEYS.has(normalized)) {
-    throw new Error(`${envKey} uses a public Anvil/Hardhat key, which is refused on Aevum 44005.`);
-  }
-  return privateKeyToAccount(normalized);
+  return privateKeyToAccount(validateServerPrivateKeyHex(raw, envKey));
 }
 
 export function getServerWalletClient(envKey: string): { account: PrivateKeyAccount; client: WalletClient } | null {
